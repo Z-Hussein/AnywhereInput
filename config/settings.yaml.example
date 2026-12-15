@@ -22,6 +22,12 @@ screen_capture:
   scale: 0.7
   show_cursor: true
 
+audio:
+  enabled: true           # stream system audio to the client by default
+  # sample_rate: 48000    # auto: 48000 local / 24000 over a tunnel
+  # channels: 2           # auto: stereo local / mono over a tunnel
+  # device: ""            # capture device name; empty = speaker loopback
+
 auth:
   token_length: 32
   token_rotation_hotkey: "ctrl+n"
