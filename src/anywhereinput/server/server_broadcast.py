@@ -19,8 +19,17 @@ log = get_logger(__name__)
 class BroadcastManager:
     """Manages screen frame broadcasting and client state notifications."""
 
+    # Adaptive streaming tuning
+    ADAPTIVE_REDUCE_INTERVAL = 2.0  # seconds between reductions
+    ADAPTIVE_RECOVER_INTERVAL = 5.0  # seconds between recoveries
+    ADAPTIVE_MIN_QUALITY = 20
+    ADAPTIVE_QUALITY_FACTOR = 0.8
+    ADAPTIVE_QUALITY_RECOVER = 5
+    ADAPTIVE_MAX_SKIP_RATIO = 4
+
     def __init__(self, server: "AnywhereInputServer") -> None:
         self.server = server
+        self._base_quality = 40
 
     async def broadcast_to_all(self, msg: str) -> None:
         """Send a JSON message to all connected WebSocket clients."""
@@ -45,6 +54,7 @@ class BroadcastManager:
                 for ws in dead:
                     self.server._client_tokens.pop(ws, None)
                     self.server._client_meta.pop(ws, None)
+                    self.server._pong_timestamps.pop(ws, None)
                 self.server._clients -= dead
 
     async def broadcast_to_all_bytes(self, msg: bytes) -> None:
@@ -70,6 +80,7 @@ class BroadcastManager:
                 for ws in dead:
                     self.server._client_tokens.pop(ws, None)
                     self.server._client_meta.pop(ws, None)
+                    self.server._pong_timestamps.pop(ws, None)
                 self.server._clients -= dead
 
     def on_screen_state_change(self, state) -> None:
@@ -89,7 +100,7 @@ class BroadcastManager:
         )
 
         def _schedule_broadcast() -> None:
-            asyncio.create_task(self.broadcast_to_all(msg))
+            self.server.spawn(self.broadcast_to_all(msg))
 
         self.server._event_loop.call_soon_threadsafe(_schedule_broadcast)
 
@@ -135,9 +146,82 @@ class BroadcastManager:
     def get_fps_estimate(self) -> int:
         """Get real-time FPS estimate from screen capturer stats."""
         try:
-            return self.server.screen.fps_estimate  # type: ignore[attr-defined]
-        except (AttributeError, Exception):
+            return int(self.server.screen.fps_estimate)  # type: ignore[attr-defined]
+        except Exception:
             return 0
+
+    def _adapt_stream(
+        self, interval: float, target_interval: float, skipped: int
+    ) -> None:
+        """Trade JPEG quality for bandwidth first, then frame rate.
+
+        Called once per captured frame. On sustained pacing delays it lowers
+        the encode quality (fewer bytes, cheap CPU change) before skipping
+        frames; when pacing is healthy it restores both gradually.
+        """
+        now = time.time()
+        screen = self.server.screen
+        if interval > target_interval * 1.5:
+            self.server._adaptive_delay_count += 1
+            if (
+                self.server._adaptive_delay_count >= 5
+                and (now - self.server._adaptive_last_reduce)
+                > self.ADAPTIVE_REDUCE_INTERVAL
+            ):
+                quality = getattr(screen, "quality", None)
+                if quality is not None and quality > self.ADAPTIVE_MIN_QUALITY:
+                    new_quality = max(
+                        self.ADAPTIVE_MIN_QUALITY,
+                        int(quality * self.ADAPTIVE_QUALITY_FACTOR),
+                    )
+                    try:
+                        screen.quality = new_quality  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                    log.info(
+                        "[Stream] Adaptive: reducing JPEG quality to %d "
+                        "(congested link)",
+                        new_quality,
+                    )
+                elif self.server._adaptive_skip_ratio < self.ADAPTIVE_MAX_SKIP_RATIO:
+                    self.server._adaptive_skip_ratio += 1
+                    log.info(
+                        "[Stream] Adaptive: reducing effective FPS (skip_ratio=%d)",
+                        self.server._adaptive_skip_ratio,
+                    )
+                self.server._adaptive_last_reduce = now
+                self.server._adaptive_delay_count = 0
+            return
+
+        # Healthy frame - recover slowly.
+        if self.server._adaptive_delay_count > 0:
+            self.server._adaptive_delay_count -= 1
+            return
+        if skipped != 0:
+            return
+        if (now - self.server._adaptive_last_reduce) <= self.ADAPTIVE_RECOVER_INTERVAL:
+            return
+
+        quality = getattr(screen, "quality", None)
+        if quality is not None and quality < self._base_quality:
+            try:
+                screen.quality = min(  # type: ignore[attr-defined]
+                    self._base_quality, quality + self.ADAPTIVE_QUALITY_RECOVER
+                )
+            except Exception:
+                pass
+            self.server._adaptive_last_reduce = now
+            log.info(
+                "[Stream] Adaptive: restoring JPEG quality to %d",
+                screen.quality,  # type: ignore[attr-defined]
+            )
+        elif self.server._adaptive_skip_ratio > 0:
+            self.server._adaptive_skip_ratio -= 1
+            self.server._adaptive_last_reduce = now
+            log.info(
+                "[Stream] Adaptive: recovering FPS (skip_ratio=%d)",
+                self.server._adaptive_skip_ratio,
+            )
 
     async def run(self) -> None:
         """Main broadcast loop: capture frames and broadcast to clients."""
@@ -147,6 +231,8 @@ class BroadcastManager:
         max_empty_frames = 10
         last_heartbeat = time.time()
         frame_timestamp = 0.0
+        # Monotonic pacing deadline (see the sleep at the end of the loop).
+        next_deadline = time.perf_counter()
 
         # Adaptive FPS: track delays and auto-reduce frame rate
         self.server._adaptive_delay_count = 0
@@ -154,9 +240,10 @@ class BroadcastManager:
             0  # 0=none, 1=skip every 2nd, 2=every 3rd, etc.
         )
         self.server._adaptive_last_reduce = time.time()
+        self._base_quality = int(getattr(self.server.screen, "quality", 40) or 40)
 
         # Bandwidth tracking: rolling window of bytes sent over last 5 seconds
-        self.server._bw_bytes_window: list = []  # list of (timestamp, size) tuples
+        self.server._bw_bytes_window = []  # list of (timestamp, size) tuples
 
         while self.server._running:
             try:
@@ -167,11 +254,13 @@ class BroadcastManager:
                     5, base_fps // (1 + self.server._adaptive_skip_ratio)
                 )
                 target_interval = 1.0 / effective_fps
-                capture_start = time.time()
 
                 if self.server.screen.enabled:  # type: ignore[attr-defined]
                     frame = await loop.run_in_executor(None, self.server.screen.capture)  # type: ignore[attr-defined]
                     frame_timestamp = time.time()
+                    if frame:
+                        # Watchdog below measures time since the last good frame.
+                        last_heartbeat = frame_timestamp
 
                 if frame and self.server.clients:
                     # Send with per-client backpressure — skip slow clients
@@ -191,7 +280,12 @@ class BroadcastManager:
                             ws._last_frame_time = time.time()  # type: ignore[attr-defined]
                             # Track bandwidth for this successful send
                             if self.server:
-                                self.server._bw_bytes_window.append((time.time(), len(frame)))
+                                window = self.server._bw_bytes_window
+                                window.append((time.time(), len(frame)))
+                                # The 5s window is only pruned when read; bound
+                                # memory for long high-FPS sessions.
+                                if len(window) > 10000:
+                                    del window[: len(window) - 10000]
                         except Exception as e:
                             log.debug("send_bytes failed: %s", e)
                             dead.add(ws)
@@ -208,43 +302,12 @@ class BroadcastManager:
                             for ws in dead:
                                 self.server._client_tokens.pop(ws, None)
                                 self.server._client_meta.pop(ws, None)
+                                self.server._pong_timestamps.pop(ws, None)
                             self.server._clients -= dead
 
                     # Adaptive FPS: if too many clients are behind, reduce frame rate
                     now = time.time()
-                    interval = now - frame_timestamp
-                    if interval > target_interval * 1.5:
-                        self.server._adaptive_delay_count += 1
-                        # Reduce FPS after 5 consecutive delays (but not more than every 2s)
-                        if (
-                            self.server._adaptive_delay_count >= 5
-                            and self.server._adaptive_skip_ratio < 4
-                            and (now - self.server._adaptive_last_reduce) > 2.0
-                        ):
-                            self.server._adaptive_skip_ratio += 1
-                            self.server._adaptive_last_reduce = now
-                            self.server._adaptive_delay_count = 0
-                            log.info(
-                                "[Stream] Adaptive: reducing effective FPS to %d "
-                                "(skip_ratio=%d, %d clients, %d skipped)",
-                                effective_fps,
-                                self.server._adaptive_skip_ratio,
-                                len(client_list),
-                                skipped,
-                            )
-                    else:
-                        # Reset delay count on good frames, recover FPS slowly
-                        if self.server._adaptive_delay_count > 0:
-                            self.server._adaptive_delay_count -= 1
-                        elif self.server._adaptive_skip_ratio > 0 and skipped == 0:
-                            # No delays and no skips for a while — try recovering
-                            if (now - self.server._adaptive_last_reduce) > 5.0:
-                                self.server._adaptive_skip_ratio -= 1
-                                self.server._adaptive_last_reduce = now
-                                log.info(
-                                    "[Stream] Adaptive: recovering FPS to %d",
-                                    effective_fps,
-                                )
+                    self._adapt_stream(now - frame_timestamp, target_interval, skipped)
 
                 elif frame:
                     pass
@@ -296,12 +359,17 @@ class BroadcastManager:
                     last_state = current_state
                     log.info("[Stream] State: %s", current_state)
 
-                elapsed = time.time() - capture_start
-                if elapsed > target_interval:
-                    remaining = 0
-                else:
-                    remaining = target_interval - elapsed
-                await asyncio.sleep(max(0, remaining))
+                # Pace to a monotonic deadline. When a frame runs late, run
+                # the next one immediately instead of sleeping again: an OS
+                # sleep can overshoot its requested duration (Windows timer
+                # granularity), which would silently cap high-FPS streams.
+                next_deadline += target_interval
+                now_perf = time.perf_counter()
+                if next_deadline < now_perf - target_interval:
+                    next_deadline = now_perf  # far behind - drop the backlog
+                delay = next_deadline - now_perf
+                if delay > 0:
+                    await asyncio.sleep(delay)
 
             except Exception as e:
                 log.exception("[Stream] Critical error: %s", e)
