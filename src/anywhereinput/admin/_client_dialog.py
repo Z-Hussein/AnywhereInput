@@ -6,6 +6,7 @@ import urllib.request as urq
 
 from anywhereinput._constants import DEFAULT_PORT
 from anywhereinput.logging_config import get_logger
+from ._utils import server_url
 from PyQt6.QtCore import Qt, QMetaObject, Q_ARG, pyqtSlot
 from PyQt6.QtWidgets import (
     QDialog,
@@ -55,7 +56,7 @@ class ClientListDialog(QDialog):
     def _refresh(self):
         def fetch():
             try:
-                req = urq.Request(f"http://127.0.0.1:{self._port}/api/clients")
+                req = urq.Request(server_url(self._port, "/api/clients"))
                 with urq.urlopen(req, timeout=2) as resp:
                     data = json.loads(resp.read())
 
@@ -145,7 +146,7 @@ class ClientListDialog(QDialog):
         def do_kick():
             try:
                 req = urq.Request(
-                    f"http://127.0.0.1:{self._port}/api/clients/{client_id}/kick",
+                    server_url(self._port, f"/api/clients/{client_id}/kick"),
                     method="POST",
                     headers={"Content-Type": "application/json"},
                 )
@@ -159,7 +160,11 @@ class ClientListDialog(QDialog):
             except urq.HTTPError as http_err:
                 # 404 means the client already disconnected between list and kick
                 status = http_err.code if hasattr(http_err, "code") else ""
-                msg = f"Client already disconnected (was no longer connected)" if status == 404 else f"Kick failed (HTTP {status})"
+                msg = (
+                    "Client already disconnected (was no longer connected)"
+                    if status == 404
+                    else f"Kick failed (HTTP {status})"
+                )
                 log.warning("Kick HTTP error: %s", http_err)
                 QMetaObject.invokeMethod(
                     self,
