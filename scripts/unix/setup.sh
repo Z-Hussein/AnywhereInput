@@ -5,7 +5,7 @@ echo "AnywhereInput - Linux/macOS Setup"
 echo "=================================="
 
 if ! command -v python3 &> /dev/null; then
-    echo "ERROR: Python 3 not found. Please install Python 3.9+"
+    echo "ERROR: Python 3 not found. Please install Python 3.10+"
     exit 1
 fi
 
@@ -21,4 +21,4 @@ pip install --upgrade pip
 pip install -e .
 
 echo ""
-echo "Setup complete! Run './scripts/linux/run.sh' to start."
+echo "Setup complete! Run './scripts/unix/run.sh' to start."
