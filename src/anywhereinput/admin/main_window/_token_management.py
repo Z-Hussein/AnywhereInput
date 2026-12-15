@@ -15,8 +15,8 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 
-from anywhereinput._constants import DEFAULT_PORT
 from .._token_dialog import TokenManagerDialog
+from .._utils import server_url
 
 log = logging.getLogger("anywhereinput.admin")
 
@@ -26,7 +26,7 @@ def refresh_tokens(window) -> None:
         import urllib.request as urq
 
         req = urq.Request(
-            f"http://127.0.0.1:{window.settings_panel.get_params()['port']}/api/tokens"
+            server_url(window.settings_panel.get_params()["port"], "/api/tokens")
         )
         with urq.urlopen(req, timeout=2) as resp:
             data = json.loads(resp.read())
@@ -34,11 +34,39 @@ def refresh_tokens(window) -> None:
     except Exception as e:
         log.debug("Token list fetch failed, using local store: %s", e)
         tokens = window._store.list_all()
+    apply_tokens(window, tokens)
+
+
+def apply_tokens(window, tokens) -> None:
+    """Update the token table from already-fetched data (None = local store)."""
+    if tokens is None:
+        tokens = window._store.list_all()
     window._current_tokens = tokens
-    populate_token_table(window, tokens)
+    search = getattr(window, "token_search_input", None)
+    filter_token_table(window, search.text() if search else "")
+
+
+def _checked_tokens(window) -> set:
+    """Full token values currently checked in the table."""
+    checked = set()
+    for row in range(window.token_table.rowCount()):
+        item = window.token_table.item(row, 0)
+        tok_item = window.token_table.item(row, 2)
+        if item and tok_item and item.checkState() == Qt.CheckState.Checked:
+            checked.add(tok_item.toolTip())
+    return checked
+
+
+def _find_token_row(window, full_token: str) -> int:
+    for row in range(window.token_table.rowCount()):
+        item = window.token_table.item(row, 2)
+        if item and item.toolTip() == full_token:
+            return row
+    return -1
 
 
 def populate_token_table(window, tokens) -> None:
+    checked = _checked_tokens(window)
     window.token_table.setRowCount(len(tokens))
     has_tokens = len(tokens) > 0
     window.token_table.setVisible(has_tokens)
@@ -49,7 +77,12 @@ def populate_token_table(window, tokens) -> None:
             cb = QTableWidgetItem()
             window.token_table.setItem(i, 0, cb)
         cb.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-        cb.setCheckState(Qt.CheckState.Unchecked)
+        # Preserve selections across auto-refresh.
+        cb.setCheckState(
+            Qt.CheckState.Checked
+            if t.get("full_token") in checked
+            else Qt.CheckState.Unchecked
+        )
 
         window.token_table.setItem(i, 1, QTableWidgetItem(t["name"]))
 
@@ -101,6 +134,10 @@ def make_permission_badges(perms: list) -> QWidget:
         "scroll": ("#1e3a5f", "#93c5fd"),
         "keyboard": ("#3b1f4e", "#c084fc"),
         "screen_toggle": ("#1a3a2a", "#6ee7b7"),
+        "audio": ("#3b2a1a", "#fdba74"),
+        "clipboard": ("#1f3a3a", "#67e8f9"),
+        "chat": ("#3b1a2a", "#f9a8d4"),
+        "files": ("#1a2a3b", "#7dd3fc"),
         "ping": ("#3b3b1a", "#fde68a"),
     }
 
@@ -168,9 +205,12 @@ def new_token(window) -> None:
         window.activity_log.log_token_created(name)
 
 
-def edit_token_by_row(window, row: int, port: int = DEFAULT_PORT) -> None:
+def edit_token_by_row(window, row: int, port: int | None = None) -> None:
     from PyQt6.QtWidgets import QMessageBox
 
+    if port is None:
+        # Must match the configured port, not the default one.
+        port = window.settings_panel.get_params()["port"]
     full_tok = (
         window.token_table.item(row, 2).toolTip()
         if window.token_table.item(row, 2)
@@ -215,7 +255,7 @@ def revoke_token(window, full_token: str) -> None:
 
             port = window.settings_panel.get_params()["port"]
             req = urq.Request(
-                f"http://127.0.0.1:{port}/api/tokens/{full_token}",
+                server_url(port, f"/api/tokens/{full_token}"),
                 method="DELETE",
             )
             with urq.urlopen(req, timeout=5) as resp:
@@ -227,7 +267,7 @@ def revoke_token(window, full_token: str) -> None:
 
 
 def copy_token(window, full_token: str) -> None:
-    qapp = QApplication.instance()
+    qapp: QApplication | None = QApplication.instance()
     if qapp is None:
         return
     cb = qapp.clipboard()  # type: ignore[attr-defined]
@@ -257,11 +297,15 @@ def token_context_menu(window, pos) -> None:
 
     edit_act = menu.addAction("Edit")
     if edit_act:
-        edit_act.triggered.connect(lambda: edit_token_by_row(window, row))
+        edit_act.triggered.connect(
+            lambda: edit_token_by_row(window, _find_token_row(window, full_token))
+        )
 
     dup_act = menu.addAction("Duplicate")
     if dup_act:
-        dup_act.triggered.connect(lambda: duplicate_token(window, row))
+        dup_act.triggered.connect(
+            lambda: duplicate_token(window, _find_token_row(window, full_token))
+        )
 
     menu.addSeparator()
 
@@ -354,7 +398,7 @@ def remove_selected_multi(window) -> None:
     for row, full_tok, name in checked_rows:
         try:
             req = urq.Request(
-                f"http://127.0.0.1:{port}/api/tokens/{full_tok}",
+                server_url(port, f"/api/tokens/{full_tok}"),
                 method="DELETE",
             )
             with urq.urlopen(req, timeout=5) as resp:
