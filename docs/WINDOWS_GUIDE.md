@@ -2,7 +2,7 @@
 
 ## 1. Prerequisites
 
-### Install Python 3.9+
+### Install Python 3.10+
 1. Download from [python.org/downloads](https://www.python.org/downloads/)
 2. Run the installer - **check "Add Python to PATH"** before clicking Install
 3. Verify: open a new Command Prompt or PowerShell and run:
@@ -124,6 +124,10 @@ anywhereinput --host 127.0.0.1 --port 8008 --fps 120 --quality 40 --scale 0.7 --
 | `--scale` | `0.7` | Stream scale factor (0.1=small, 1.0=full) |
 | `--no-capture` | off | Disable screen capture (test connectivity only) |
 | `--monitor` | `0` | Fixed monitor index (0=auto-track cursor) |
+| `--audio / --no-audio` | on | Stream system audio (needs `pip install anywhereinput[audio]`) |
+| `--audio-rate` | `48000` | Audio sample rate in Hz |
+| `--audio-channels` | `2` | 1=mono (half bandwidth), 2=stereo |
+| `--audio-device` | speaker loopback | Capture device name |
 
 ---
 
@@ -134,6 +138,9 @@ anywhereinput --host 127.0.0.1 --port 8008 --fps 120 --quality 40 --scale 0.7 --
 3. Enter the token and tap **Connect**
 4. Use the touchpad area to move/click, keyboard button for typing, scroll buttons for scrolling
 5. Tap anywhere on the live screen stream to move cursor there
+6. Use the speaker button in the top bar to mute/unmute the streamed system audio
+
+The terminal / admin app also shows a **QR code** - scan it with your phone camera to open the client with the URL and token already filled in.
 
 ### Touchpad Controls
 | Action | How |
@@ -156,8 +163,13 @@ Run `scripts\windows\setup.bat` as Administrator (right-click → Run as Adminis
 
 ### Screen capture shows black screen
 - Update your GPU drivers
-- Run `run.bat` as Administrator
+- Make sure the server runs in your normal desktop session (not as a service or in session 0)
 - Test connectivity with the `--no-capture` flag
+
+> ⚠️ Do **not** run the server as Administrator. It only needs your normal user
+> session, and elevation lets a compromised session control elevated windows
+> too. `setup.bat` may need Administrator for installation, but `run.bat`/the
+> server should not.
 
 ### Cloudflared download fails
 Manually download from [github.com/cloudflare/cloudflared](https://github.com/cloudflare/cloudflared/releases/latest) and place `cloudflared.exe` in the project root folder.
@@ -189,6 +201,7 @@ For developers building custom clients:
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/ws` | WebSocket connection (send `{"type": "auth", "token": "..."}`) |
+| GET | `/ws/audio` | Audio WebSocket (s16le PCM frames, `audio` permission) |
 | GET | `/api/screen` | Screen dimensions → `{"width": 1920, "height": 1080}` |
 | GET | `/api/engine` | Input + screen engine status (`state`, `failure_count`, `screen_engine`) |
 | GET | `/api/monitors` | Monitor info → `{"monitors": [...], "current": 0, "auto_track": true}` |
