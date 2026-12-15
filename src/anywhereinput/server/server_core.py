@@ -10,13 +10,20 @@ from anywhereinput.logging_config import get_logger
 
 from ..auth import TokenManager
 from anywhereinput.screen_capture import ScreenCapture
+from ..audio_capture import AudioCapture
 from ..tunnel_manager import TunnelManager
 from ..client import ClientHandler
 from ..mouse_worker import MouseWorker, _pyautogui_lock
 from ._token_handlers import TokenAPI
 from ._request_handlers import RequestAPI
-from .._ip import parse_ip_str
+from .server_chat import ChatAPI, ChatHub
+from .server_files import FileAPI
+from .._ip import parse_ip_str, resolve_client_ip
 from ._rate_limiter import create_rate_limiter_middleware
+from .._constants import (
+    DEFAULT_AUDIO_CHANNELS,
+    DEFAULT_AUDIO_SAMPLE_RATE,
+)
 
 log = get_logger(__name__)
 logger = log  # Alias for test compatibility
@@ -25,6 +32,7 @@ from .server_ws import WebSocketHandler
 from .server_messages import MessageHandler
 from .server_broadcast import BroadcastManager
 from .server_clients import ClientManager
+from .server_audio import AudioWebSocketHandler
 from .server_lifecycle import ServerLifecycle
 
 
@@ -84,6 +92,11 @@ class AnywhereInputServer:
         scale: float = 0.7,
         no_capture: bool = False,
         monitor: int = 0,
+        audio: bool = False,
+        audio_device: Optional[str] = None,
+        audio_rate: int = DEFAULT_AUDIO_SAMPLE_RATE,
+        audio_channels: int = DEFAULT_AUDIO_CHANNELS,
+        https: bool = False,
     ) -> None:
         """Initialize the server with capture and network settings.
 
@@ -95,9 +108,16 @@ class AnywhereInputServer:
             scale: Scale factor for captured frames (0.1-1.0).
             no_capture: Disable screen capture if True.
             monitor: Monitor index to capture (0 = auto-track cursor).
+            audio: Stream host system audio to clients.
+            audio_device: Explicit capture device name (default: speaker loopback).
+            audio_rate: Audio sample rate in Hz.
+            audio_channels: Audio channel count (1 = mono, 2 = stereo).
+            https: Serve HTTPS with a self-signed certificate (LAN secure
+                context for clipboard / wake lock; browsers will warn).
         """
         self.host = host
         self.port = port
+        self.https = https
         self.token_manager = TokenManager()
         self.tunnel_manager = TunnelManager()
         self.client_handler = ClientHandler()
@@ -108,11 +128,15 @@ class AnywhereInputServer:
         self._pong_timestamps: dict[web.WebSocketResponse, float] = {}
         self._event_loop: Optional[asyncio.AbstractEventLoop] = None
         self._ping_check_task: Optional[asyncio.Task] = None
+        self._audio_task: Optional[asyncio.Task] = None
+        self._background_tasks: Set[asyncio.Task] = set()
         self._running = False
         self._start_time: float = 0.0
         self._adaptive_delay_count: int = 0
         self._adaptive_skip_ratio: int = 0
         self._adaptive_last_reduce: float = 0.0
+        # Rolling (timestamp, bytes) window for the bandwidth metric.
+        self._bw_bytes_window: list = []
 
         self.screen = ScreenCapture(
             fps=fps,
@@ -123,6 +147,13 @@ class AnywhereInputServer:
         )
         self.screen._pyautogui_lock = _pyautogui_lock  # type: ignore[attr-defined]
         self.screen.enabled = not no_capture  # type: ignore[attr-defined]
+
+        self.audio = AudioCapture(
+            enabled=audio,
+            sample_rate=audio_rate,
+            channels=audio_channels,
+            device=audio_device,
+        )
 
         self.app = web.Application(
             middlewares=[
@@ -140,7 +171,9 @@ class AnywhereInputServer:
         self.ws: WebSocketHandler = WebSocketHandler(self)
         self.messages: MessageHandler = MessageHandler(self)
         self.broadcast: BroadcastManager = BroadcastManager(self)
+        self.chat_hub: ChatHub = ChatHub(self)
         self.clients_mgr: ClientManager = ClientManager(self)
+        self.audio_ws: AudioWebSocketHandler = AudioWebSocketHandler(self)
         self.lifecycle: ServerLifecycle = ServerLifecycle(self)
 
         self._setup_routes()
@@ -148,6 +181,27 @@ class AnywhereInputServer:
     @property
     def clients(self) -> Set[web.WebSocketResponse]:
         return self._clients
+
+    def spawn(self, coro) -> asyncio.Task:
+        """Run *coro* as a task while keeping a strong reference to it.
+
+        Without a strong reference the event loop may garbage-collect a
+        fire-and-forget task before it finishes, and unretrieved task
+        exceptions are silently dropped. This keeps the reference until the
+        task completes and logs any failure.
+        """
+        task = asyncio.ensure_future(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_task_done)
+        return task
+
+    def _background_task_done(self, task: asyncio.Task) -> None:
+        self._background_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.debug("Background task failed: %s", exc)
 
     def _on_screen_state_change(self, state) -> None:
         """Callback from screen capture engine on state change."""
@@ -169,35 +223,51 @@ class AnywhereInputServer:
         self.broadcast.on_screen_state_change(state)
 
     def _get_client_ip(self, request):
-        """Extract real client IP and port from a request."""
-        xff = request.headers.get("X-Forwarded-For")
-        if xff:
-            first_ip = xff.split(",")[0].strip()
-            if first_ip and first_ip != "unknown":
-                return parse_ip_str(first_ip)
+        """Extract real client IP and port from a request.
+
+        X-Forwarded-For is only honored when the direct peer is loopback
+        (local tunnel agent / reverse proxy), see ``_ip.resolve_client_ip``.
+        """
         peer = request.remote
         if isinstance(peer, str):
-            return parse_ip_str(peer)
-        return (getattr(peer, "host", "unknown") or "unknown"), getattr(
-            peer, "port", 0
-        ) or 0
+            peer_host, peer_port = parse_ip_str(peer)
+        else:
+            peer_host = getattr(peer, "host", "unknown") or "unknown"
+            peer_port = getattr(peer, "port", 0) or 0
+        xff = request.headers.get("X-Forwarded-For")
+        host = resolve_client_ip(peer_host, xff)
+        if host != peer_host:
+            # Forwarded header used - normalize it and drop the port, which
+            # belongs to the proxy hop, not the client.
+            return parse_ip_str(host)[0], 0
+        return peer_host, peer_port
 
     def _setup_routes(self):
         """Register all routes on the aiohttp application."""
         self.app.router.add_get("/", self.client_handler.index)
         self.app.router.add_get("/favicon.ico", self.client_handler.favicon_handler)
+        # Serve the service worker at the root so it can control '/' (PWA).
+        self.app.router.add_get("/sw.js", self.client_handler.service_worker)
+        self.app.router.add_get(
+            "/manifest.webmanifest", self.client_handler.web_manifest
+        )
         self.app.router.add_static(
             "/static/", path=str(self.client_handler.static_dir), name="static"
         )
         # WebSocket endpoint
         self.app.router.add_get("/ws", self.ws.handle)
+        self.app.router.add_get("/ws/audio", self.audio_ws.handle)
         # HTTP endpoints
         self.http.register_routes(self.app.router)
         # TokenAPI & RequestAPI routes
         self._token_api = TokenAPI(self)
         self._request_api = RequestAPI(self)
+        self._chat_api = ChatAPI(self)
+        self._file_api = FileAPI(self)
         self._token_api.register_routes(self.app.router)
         self._request_api.register_routes(self.app.router)
+        self._chat_api.register_routes(self.app.router)
+        self._file_api.register_routes(self.app.router)
 
     async def start(self, tunnel_provider: Optional[str] = None) -> None:
         """Start the server with optional tunnel provider.
@@ -235,63 +305,37 @@ def main():
     import sys
 
     from .._constants import (
-        DEFAULT_HOST,
-        DEFAULT_PORT,
-        DEFAULT_FPS,
-        DEFAULT_QUALITY,
-        DEFAULT_SCALE,
         LOW_BW_FPS,
         LOW_BW_QUALITY,
         LOW_BW_SCALE,
     )
-    from ..config_loader import load_settings, get_setting
+    from ..cli import add_server_arguments, print_tunnel_help, resolve_audio_defaults
+    from ..config_loader import load_settings
+    from ..logging_config import configure_from_args
 
     cfg = load_settings()
 
     parser = argparse.ArgumentParser(prog="anywhereinput-server", add_help=True)
-    parser.add_argument(
-        "--host",
-        default=get_setting(cfg, "server", "host", default=DEFAULT_HOST),
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=get_setting(cfg, "server", "port", default=DEFAULT_PORT),
-    )
-    parser.add_argument(
-        "--fps",
-        type=int,
-        default=get_setting(cfg, "screen_capture", "fps", default=DEFAULT_FPS),
-    )
-    parser.add_argument(
-        "--quality",
-        type=int,
-        default=get_setting(cfg, "screen_capture", "quality", default=DEFAULT_QUALITY),
-    )
-    parser.add_argument(
-        "--scale",
-        type=float,
-        default=get_setting(cfg, "screen_capture", "scale", default=DEFAULT_SCALE),
-    )
-    parser.add_argument("--monitor", type=int, default=0)
-    parser.add_argument("--no-capture", action="store_true")
-    parser.add_argument(
-        "--low-bandwidth",
-        action="store_true",
-        help="Optimize for mobile data (15fps, q60, half scale)",
-    )
-    parser.add_argument(
-        "--tunnel",
-        choices=["cloudflare", "tailscale", "pinggy", "zrok2", "local"],
-        default="cloudflare",
-    )
+    add_server_arguments(parser, cfg)
     args = parser.parse_args()
+
+    if args.help_tunnels:
+        print_tunnel_help()
+        return
+
+    configure_from_args(args)
 
     # Apply low-bandwidth preset
     if args.low_bandwidth:
         args.fps = LOW_BW_FPS
         args.quality = LOW_BW_QUALITY
         args.scale = LOW_BW_SCALE
+
+    # Preserve the historical default of Cloudflare when no tunnel is given.
+    tunnel_name = args.tunnel if args.tunnel is not None else "cloudflare"
+
+    # Lean audio defaults on tunnels unless explicitly configured.
+    resolve_audio_defaults(args)
 
     # SIGHUP triggers graceful restart (re-exec)
     _restart_requested = False
@@ -314,13 +358,19 @@ def main():
             scale=args.scale,
             monitor=args.monitor,
             no_capture=args.no_capture,
+            audio=args.audio,
+            audio_device=args.audio_device,
+            audio_rate=args.audio_rate,
+            audio_channels=args.audio_channels,
+            https=getattr(args, "https", False),
         )
 
-        tunnel_provider = None if args.tunnel == "local" else args.tunnel
+        tunnel_provider = None if tunnel_name == "local" else tunnel_name
 
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         exit_reason = "unknown"
+        startup_error: Optional[BaseException] = None
         try:
             loop.run_until_complete(server.start(tunnel_provider=tunnel_provider))
         except KeyboardInterrupt:
@@ -328,6 +378,7 @@ def main():
         except Exception as e:
             log.error("Server startup failed: %s", e)
             exit_reason = "error"
+            startup_error = e
 
         # Stop the server (notify clients if restarting)
         try:
@@ -339,7 +390,9 @@ def main():
         loop.close()
 
         if exit_reason == "error":
-            raise
+            if startup_error is not None:
+                raise startup_error
+            raise RuntimeError("Server startup failed")
         if exit_reason == "shutdown" or not _restart_requested:
             break
 
