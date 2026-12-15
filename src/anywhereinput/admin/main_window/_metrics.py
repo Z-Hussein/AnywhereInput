@@ -2,6 +2,8 @@
 
 import json
 import logging
+
+from .._utils import server_url
 import time as _time
 
 log = logging.getLogger("anywhereinput.admin")
@@ -19,6 +21,16 @@ def format_uptime(seconds: float) -> str:
 
 
 def on_status_changed(window, status: str) -> None:
+    # Ignore stale signals from a worker that was already replaced (e.g. the
+    # old worker's queued "stopped" arriving after a restart).
+    try:
+        sender = window.sender()
+    except Exception:
+        sender = None
+    current = getattr(window, "_server_thread", None)
+    if sender is not None and current is not None and sender is not current:
+        return
+
     if status == "running":
         window.status_bar.set_server_state("healthy")
         window._status_indicator.setText("Running")
@@ -33,6 +45,15 @@ def on_status_changed(window, status: str) -> None:
         if hasattr(window, "_overview_tunnel_lbl") and window._tunnel_url:
             window._overview_tunnel_lbl.setText(window._tunnel_url)
     elif status == "stopped":
+        # The process exited on its own (crash/quit): stop polling and drop the
+        # finished thread. Keep the reference until it has really finished -
+        # destroying a running QThread aborts the process.
+        if current is not None and current.wait(500):
+            window._server_thread = None
+            window._last_params = None
+        from ._server_control import stop_auto_refresh
+
+        stop_auto_refresh(window)
         window.status_bar.set_server_state("offline", message="Process exited")
         window.status_bar.set_tunnel_disconnected("Offline")
         window.status_bar.clear_metrics()
@@ -57,8 +78,56 @@ def on_status_changed(window, status: str) -> None:
         window.dash_bw_lbl.setText("-")
 
 
+def apply_dashboard(window, engine=None, clients=None) -> None:
+    """Update dashboard widgets from already-fetched payloads.
+
+    Args:
+        engine: Parsed ``/api/engine`` response, or None if the fetch failed.
+        clients: Parsed ``/api/clients`` response, or None if the fetch failed.
+    """
+    if engine is not None:
+        state = (engine.get("state") or "unknown").lower()
+        window.status_bar.set_server_state(state, message=engine.get("message") or "")
+
+        # FPS: try top-level "fps" first (real-time estimate), then fall back
+        fps = engine.get("fps")
+        if fps is None:
+            fps = (engine.get("screen_engine") or {}).get("fps")
+        window.status_bar.set_fps(fps)
+        if fps is not None and fps > 0:
+            window.dash_fps_lbl.setText(f"{fps} fps")
+        else:
+            window.dash_fps_lbl.setText("-")
+
+        bandwidth = engine.get("bandwidth_bytes_sec")
+        if bandwidth is not None:
+            mb = bandwidth / (1024 * 1024)
+            window.dash_bw_lbl.setText(f"{mb:.1f} MB/s")
+        else:
+            window.dash_bw_lbl.setText("-")
+    else:
+        window.dash_fps_lbl.setText("-")
+        window.dash_bw_lbl.setText("-")
+
+    if clients is not None:
+        count = len(clients.get("clients", []))
+        window.status_bar.set_clients(count)
+        window.dash_clients_lbl.setText(str(count))
+    else:
+        window.dash_clients_lbl.setText("?")
+
+    # Pending requests count comes from the request refresh.
+    window.dash_pending_lbl.setText(str(window._pending_count))
+
+    # Uptime
+    if window._server_start_time:
+        elapsed = _time.time() - window._server_start_time
+        window.status_bar.set_uptime(elapsed)
+        window.uptime_lbl.setText(format_uptime(elapsed))
+
+
 def update_dashboard(window) -> None:
-    """Fetch engine + client data and update dashboard labels."""
+    """Fetch engine + client data and update dashboard labels (synchronous)."""
     if not (window._server_thread and window._server_thread.isRunning()):
         return
     try:
@@ -66,62 +135,21 @@ def update_dashboard(window) -> None:
 
         port = window.settings_panel.get_params()["port"]
 
-        # Engine status
+        engine = None
+        clients = None
         try:
-            eng_req = urq.Request(f"http://127.0.0.1:{port}/api/engine")
+            eng_req = urq.Request(server_url(port, "/api/engine"))
             with urq.urlopen(eng_req, timeout=2) as resp:
-                eng = json.loads(resp.read())
-            state = eng.get("state", "unknown").lower()
-            msg = eng.get("message")
-            window.status_bar.set_server_state(state, message=msg or "")
-
-            # FPS: try top-level "fps" first (real-time estimate), then fall back
-            fps = eng.get("fps")
-            if fps is None:
-                screen = eng.get("screen_engine", {})
-                fps = screen.get("fps")
-            window.status_bar.set_fps(fps)
-            if fps is not None and fps > 0:
-                window.dash_fps_lbl.setText(f"{fps} fps")
-            else:
-                window.dash_fps_lbl.setText("-")
+                engine = json.loads(resp.read())
         except Exception:
-            window.dash_fps_lbl.setText("-")
-
-        # Clients
+            engine = None
         try:
-            cli_req = urq.Request(f"http://127.0.0.1:{port}/api/clients")
+            cli_req = urq.Request(server_url(port, "/api/clients"))
             with urq.urlopen(cli_req, timeout=2) as resp:
-                cli = json.loads(resp.read())
-            clients_list = cli.get("clients", [])
-            count = len(clients_list)
-            window.status_bar.set_clients(count)
-            window.dash_clients_lbl.setText(str(count))
+                clients = json.loads(resp.read())
         except Exception:
-            window.dash_clients_lbl.setText("?")
+            clients = None
 
-        # Pending requests
-        window.dash_pending_lbl.setText(str(window._pending_count))
-
-        # Uptime
-        if window._server_start_time:
-            elapsed = _time.time() - window._server_start_time
-            window.status_bar.set_uptime(elapsed)
-            window.uptime_lbl.setText(format_uptime(elapsed))
-
-        # Bandwidth
-        try:
-            bw_req = urq.Request(f"http://127.0.0.1:{port}/api/engine")
-            with urq.urlopen(bw_req, timeout=2) as resp:
-                eng = json.loads(resp.read())
-            bandwidth = eng.get("bandwidth_bytes_sec")
-            if bandwidth is not None:
-                mb = bandwidth / (1024 * 1024)
-                window.dash_bw_lbl.setText(f"{mb:.1f} MB/s")
-            else:
-                window.dash_bw_lbl.setText("-")
-        except Exception:
-            window.dash_bw_lbl.setText("-")
-
+        apply_dashboard(window, engine, clients)
     except Exception:
         window.status_bar.set_server_state("error", message="Connection lost")
