@@ -28,6 +28,8 @@ anywhereinput --tunnel cloudflare   # or: tailscale, pinggy, zrok2, local
 
 Optional for GUI: PyQt6 (`pip install anywhereinput[app]`).
 
+Optional for audio streaming: soundcard + numpy (`pip install anywhereinput[audio]`). Linux needs a running PulseAudio/PipeWire server; macOS needs a virtual loopback device (e.g. BlackHole).
+
 ### Upgrading
 
 ```bash
@@ -54,7 +56,7 @@ pip install anywhereinput
 anywhereinput --tunnel cloudflare
 ```
 
-Python 3.9+ required — make sure **"Add Python to PATH"** is checked during installer.
+Python 3.10+ required — make sure **"Add Python to PATH"** is checked during installer.
 
 ---
 
@@ -187,7 +189,7 @@ pip install -e .
 
 ## ✅ Requirements
 
-- **Python**: 3.9+ (tested up through 3.14)
+- **Python**: 3.10+ (tested through 3.14)
 - **OS**: Windows 10/11, Linux (Ubuntu 20+, Debian, Arch, Fedora, etc.), macOS 12+
 - **GPU**: Integrated or dedicated GPU for screen capture (AMD GPUs supported)
 - **Internet**: For tunnel providers; local mode works offline
