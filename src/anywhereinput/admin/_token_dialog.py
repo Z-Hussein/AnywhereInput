@@ -7,6 +7,7 @@ from typing import Dict, Optional
 
 from anywhereinput._constants import DEFAULT_PORT
 from anywhereinput.logging_config import get_logger
+from ._utils import server_url
 from PyQt6.QtCore import QMetaObject, Q_ARG, Qt, pyqtSlot
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -18,6 +19,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QTextEdit,
     QVBoxLayout,
     QTableWidget,
@@ -65,7 +67,17 @@ class TokenManagerDialog(QDialog):
 
         perm_group = QGroupBox("Permissions")
         perm_layout = QVBoxLayout(perm_group)
-        default_perms = ["move", "click", "scroll", "keyboard", "screen_toggle"]
+        default_perms = [
+            "move",
+            "click",
+            "scroll",
+            "keyboard",
+            "screen_toggle",
+            "audio",
+            "clipboard",
+            "chat",
+            "files",
+        ]
         self.perm_checks: Dict[str, QCheckBox] = {}
         for p in default_perms:
             cb = QCheckBox(p)
@@ -91,6 +103,28 @@ class TokenManagerDialog(QDialog):
             self.ip_input.setText("\n".join(self._cached_data.get("allowed_ips", [])))
         ip_layout.addWidget(self.ip_input)
         layout.addWidget(ip_group)
+
+        expiry_group = QGroupBox("Expiry")
+        expiry_layout = QHBoxLayout(expiry_group)
+        self.expiry_spin = QSpinBox()
+        self.expiry_spin.setRange(0, 60 * 24 * 365)
+        self.expiry_spin.setSpecialValueText("Never")
+        self.expiry_spin.setSuffix(" min")
+        expiry_layout.addWidget(self.expiry_spin)
+        expiry_layout.addStretch()
+        layout.addWidget(expiry_group)
+
+        if self._existing and self._cached_data.get("expires_at"):
+            from datetime import datetime, timezone
+
+            from anywhereinput.auth import parse_expiry
+
+            expiry = parse_expiry(self._cached_data["expires_at"])
+            if expiry is not None:
+                remaining = int(
+                    (expiry - datetime.now(timezone.utc)).total_seconds() // 60
+                )
+                self.expiry_spin.setValue(max(0, remaining))
 
         if self._existing:
             show_box = QGroupBox("Token Value")
@@ -148,7 +182,7 @@ class TokenManagerDialog(QDialog):
     def _fetch_blocked(self):
         try:
             req = urq.Request(
-                f"http://127.0.0.1:{self._port}/api/tokens/{self._existing}/blocked-ips"
+                server_url(self._port, f"/api/tokens/{self._existing}/blocked-ips")
             )
             with urq.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read())
@@ -191,7 +225,9 @@ class TokenManagerDialog(QDialog):
         def do_unblock():
             try:
                 req = urq.Request(
-                    f"http://127.0.0.1:{self._port}/api/tokens/{self._existing}/blocked-ips/{ip}",
+                    server_url(
+                        self._port, f"/api/tokens/{self._existing}/blocked-ips/{ip}"
+                    ),
                     method="DELETE",
                 )
                 with urq.urlopen(req, timeout=5) as resp:
@@ -209,7 +245,10 @@ class TokenManagerDialog(QDialog):
                         self,
                         "_show_unblock_error",
                         Qt.ConnectionType.QueuedConnection,
-                        Q_ARG(str, f"Failed to refresh blocked IPs list after unblock: {ip}"),
+                        Q_ARG(
+                            str,
+                            f"Failed to refresh blocked IPs list after unblock: {ip}",
+                        ),
                     )
             except Exception as e:
                 log.error("Error unblocking IP: %s", e)
@@ -231,7 +270,7 @@ class TokenManagerDialog(QDialog):
         if not self._existing:
             return {}
         try:
-            req = urq.Request(f"http://127.0.0.1:{self._port}/api/tokens")
+            req = urq.Request(server_url(self._port, "/api/tokens"))
             with urq.urlopen(req, timeout=2) as resp:
                 data = json.loads(resp.read())
             for t in data.get("tokens", []):
@@ -248,12 +287,27 @@ class TokenManagerDialog(QDialog):
     def _on_ok(self):
         name = self.name_input.text().strip() or "unnamed"
         perms = [p for p, cb in self.perm_checks.items() if cb.isChecked()]
+        allowed_ips = [
+            line.strip()
+            for line in self.ip_input.toPlainText().splitlines()
+            if line.strip()
+        ]
+        expiry_minutes = self.expiry_spin.value()
 
         if self._existing:
             try:
-                data = json.dumps({"name": name, "permissions": perms}).encode()
+                payload = {
+                    "name": name,
+                    "permissions": perms,
+                    "allowed_ips": allowed_ips,
+                }
+                if expiry_minutes > 0:
+                    payload["expires_in"] = expiry_minutes * 60
+                elif self._cached_data.get("expires_at"):
+                    payload["expires_at"] = None  # clear a previous expiry
+                data = json.dumps(payload).encode()
                 req = urq.Request(
-                    f"http://127.0.0.1:{self._port}/api/tokens/{self._existing}",
+                    server_url(self._port, f"/api/tokens/{self._existing}"),
                     data=data,
                     headers={"Content-Type": "application/json"},
                     method="PATCH",
@@ -265,9 +319,16 @@ class TokenManagerDialog(QDialog):
                 return
         else:
             try:
-                data = json.dumps({"name": name, "permissions": perms}).encode()
+                payload = {
+                    "name": name,
+                    "permissions": perms,
+                    "allowed_ips": allowed_ips,
+                }
+                if expiry_minutes > 0:
+                    payload["expires_in"] = expiry_minutes * 60
+                data = json.dumps(payload).encode()
                 req = urq.Request(
-                    f"http://127.0.0.1:{self._port}/api/tokens",
+                    server_url(self._port, "/api/tokens"),
                     data=data,
                     headers={"Content-Type": "application/json"},
                     method="POST",
