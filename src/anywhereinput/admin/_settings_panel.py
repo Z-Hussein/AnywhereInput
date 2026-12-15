@@ -1,12 +1,14 @@
 """SettingsPanel - server config form with category-based layout."""
 
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -19,6 +21,8 @@ from anywhereinput._constants import (
     DEFAULT_FPS,
     DEFAULT_QUALITY,
     DEFAULT_SCALE,
+    DEFAULT_AUDIO_SAMPLE_RATE,
+    DEFAULT_AUDIO_CHANNELS,
 )
 from anywhereinput.config_loader import load_settings, save_settings, get_setting
 from ._capture_modes import CaptureModeManager
@@ -147,6 +151,44 @@ class SettingsPanel(QFrame):
         network_form.addRow("Tunnel:", self.tunnel_combo)
         layout.addLayout(network_form)
 
+        layout.addWidget(_separator())
+
+        # ── Audio ─────────────────────────────────────────────────────────
+        layout.addWidget(_category_header("Audio"))
+
+        audio_form = QFormLayout()
+        audio_form.setContentsMargins(8, 4, 8, 4)
+        audio_form.setSpacing(4)
+
+        self.audio_check = QCheckBox("Stream system audio to clients")
+        self.audio_check.setChecked(True)
+        self.audio_check.setToolTip(
+            "Capture what the PC is playing and stream it to the browser "
+            "client (requires: pip install anywhereinput[audio])"
+        )
+        audio_form.addRow(self.audio_check)
+
+        self.audio_rate_combo = QComboBox()
+        for rate in (16000, 22050, 24000, 32000, 44100, 48000):
+            self.audio_rate_combo.addItem(f"{rate} Hz", rate)
+        self.audio_rate_combo.setToolTip("Lower rates use less tunnel bandwidth")
+        audio_form.addRow("Rate:", self.audio_rate_combo)
+
+        self.audio_channels_combo = QComboBox()
+        self.audio_channels_combo.addItem("Stereo", 2)
+        self.audio_channels_combo.addItem("Mono (half bandwidth)", 1)
+        audio_form.addRow("Channels:", self.audio_channels_combo)
+
+        self.audio_device_edit = QLineEdit()
+        self.audio_device_edit.setPlaceholderText("Default speaker loopback")
+        self.audio_device_edit.setToolTip(
+            "Capture device name. Leave empty for the system speaker loopback; "
+            "on macOS select a virtual device such as BlackHole."
+        )
+        audio_form.addRow("Device:", self.audio_device_edit)
+
+        layout.addLayout(audio_form)
+
     def _populate_modes(self):
         self._suppress_mode_change = True
         self.mode_combo.clear()
@@ -176,6 +218,10 @@ class SettingsPanel(QFrame):
         self.quality_spin.valueChanged.connect(self._save_to_yaml)
         self.scale_spin.valueChanged.connect(self._save_to_yaml)
         self.tunnel_combo.currentIndexChanged.connect(self._save_to_yaml)
+        self.audio_check.toggled.connect(self._save_to_yaml)
+        self.audio_rate_combo.currentIndexChanged.connect(self._save_to_yaml)
+        self.audio_channels_combo.currentIndexChanged.connect(self._save_to_yaml)
+        self.audio_device_edit.editingFinished.connect(self._save_to_yaml)
 
     # ── Mode selection ────────────────────────────────────────────────────────
 
@@ -315,27 +361,62 @@ class SettingsPanel(QFrame):
         idx = self.tunnel_combo.findData(tunnel)
         if idx >= 0:
             self.tunnel_combo.setCurrentIndex(idx)
+
+        self.audio_check.setChecked(
+            bool(get_setting(self._cfg, "audio", "enabled", default=True))
+        )
+        rate = get_setting(
+            self._cfg, "audio", "sample_rate", default=DEFAULT_AUDIO_SAMPLE_RATE
+        )
+        idx = self.audio_rate_combo.findData(rate)
+        if idx >= 0:
+            self.audio_rate_combo.setCurrentIndex(idx)
+        channels = get_setting(
+            self._cfg, "audio", "channels", default=DEFAULT_AUDIO_CHANNELS
+        )
+        idx = self.audio_channels_combo.findData(channels)
+        if idx >= 0:
+            self.audio_channels_combo.setCurrentIndex(idx)
+        self.audio_device_edit.setText(
+            get_setting(self._cfg, "audio", "device", default="") or ""
+        )
+
         self._suppress_save = False
         self._suppress_mode_change = False
 
     def _save_to_yaml(self):
-        """Save current form values to local_settings.yaml."""
+        """Save current form values to local_settings.yaml.
+
+        Merges into the existing file so unrelated user configuration is not
+        silently discarded.
+        """
         if self._suppress_save:
             return
-        settings = {
+        from anywhereinput.config_loader import (
+            LOCAL_SETTINGS_YAML,
+            _deep_merge,
+            _load_yaml_file,
+        )
+
+        existing = _load_yaml_file(LOCAL_SETTINGS_YAML) or {}
+        updates = {
             "server": {
-                "host": "0.0.0.0",
                 "port": self.port_spin.value(),
                 "tunnel": self.tunnel_combo.currentData() or "local",
             },
             "screen_capture": {
-                "enabled": True,
                 "fps": self.fps_spin.value(),
                 "quality": self.quality_spin.value(),
                 "scale": self.scale_spin.value(),
             },
+            "audio": {
+                "enabled": self.audio_check.isChecked(),
+                "sample_rate": self.audio_rate_combo.currentData(),
+                "channels": self.audio_channels_combo.currentData(),
+                "device": self.audio_device_edit.text().strip(),
+            },
         }
-        save_settings(settings)
+        save_settings(_deep_merge(existing, updates))
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -346,4 +427,8 @@ class SettingsPanel(QFrame):
             "quality": self.quality_spin.value(),
             "scale": self.scale_spin.value(),
             "tunnel": self.tunnel_combo.currentData(),
+            "audio": self.audio_check.isChecked(),
+            "audio_rate": self.audio_rate_combo.currentData(),
+            "audio_channels": self.audio_channels_combo.currentData(),
+            "audio_device": self.audio_device_edit.text().strip() or None,
         }
