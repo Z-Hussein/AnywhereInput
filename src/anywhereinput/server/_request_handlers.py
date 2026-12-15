@@ -7,10 +7,17 @@ from datetime import datetime, timezone
 from aiohttp import web
 
 from .._connection_requests import _connection_requests
+from .._ip import is_local_origin
 from anywhereinput.logging_config import get_audit_logger, get_logger
 
 audit_log = get_audit_logger()
 log = get_logger(__name__)
+
+# Connection requests expire after an hour and the pending queue is bounded,
+# otherwise unauthenticated callers could grow the shared dict and token store
+# without limit.
+_REQUEST_TTL_SECONDS = 3600.0
+_MAX_PENDING_REQUESTS = 50
 
 
 class RequestAPI:
@@ -21,7 +28,31 @@ class RequestAPI:
 
     def _require_localhost(self, request) -> bool:
         ip, _ = self._srv._get_client_ip(request)
-        return str(ip) in ("127.0.0.1", "::1", "localhost")
+        if str(ip) not in ("127.0.0.1", "::1", "localhost"):
+            return False
+        origin = request.headers.get("Origin", "")
+        if origin and not is_local_origin(origin):
+            return False
+        return True
+
+    def _prune_requests(self) -> None:
+        """Drop expired requests and revoke tokens that were never approved."""
+        now = time.monotonic()
+        for req_id, info in list(_connection_requests.items()):
+            try:
+                age = now - float(info.get("timestamp", 0))
+            except (TypeError, ValueError):
+                age = _REQUEST_TTL_SECONDS + 1
+            if age <= _REQUEST_TTL_SECONDS:
+                continue
+            _connection_requests.pop(req_id, None)
+            if info.get("status") != "approved":
+                token = info.get("token")
+                if token:
+                    try:
+                        self._srv.token_manager.revoke(token)
+                    except Exception as e:
+                        log.debug("Could not revoke expired request token: %s", e)
 
     async def request_connect(self, request):
         """Client sends their name + optional info; server creates a pending request."""
@@ -29,10 +60,26 @@ class RequestAPI:
             body = await request.json()
         except Exception:
             return web.json_response({"error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
 
         client_name = (body.get("name") or body.get("client_name") or "").strip()
         if not client_name:
             return web.json_response({"error": "Name is required"}, status=400)
+        if len(client_name) > 64:
+            return web.json_response({"error": "Name is too long"}, status=400)
+
+        self._prune_requests()
+        pending = sum(
+            1
+            for info in _connection_requests.values()
+            if info.get("status") == "pending"
+        )
+        if pending >= _MAX_PENDING_REQUESTS:
+            return web.json_response(
+                {"error": "Too many pending connection requests. Try again later."},
+                status=429,
+            )
 
         request_id = secrets.token_urlsafe(12)
         token = self._srv.token_manager.generate_token(
@@ -68,6 +115,7 @@ class RequestAPI:
         """Return all connection requests (admin endpoint)."""
         if not self._require_localhost(request):
             return web.json_response({"error": "unauthorized"}, status=403)
+        self._prune_requests()
         now = time.monotonic()
         results = []
         for req_id, info in list(_connection_requests.items()):
@@ -111,6 +159,8 @@ class RequestAPI:
             body = await request.json()
         except Exception as e:
             log.debug("approve_request JSON parse failed: %s", e)
+        if not isinstance(body, dict):
+            body = {}
 
         custom_token = (body or {}).get("token", "").strip()
         admin_permissions = (body or {}).get("permissions", None)
@@ -178,6 +228,17 @@ class RequestAPI:
                 )
             self._srv.token_manager._save_tokens()
 
+        # Point status polling and the WS handshake at the token that was
+        # actually approved (a manually chosen token may differ from the
+        # auto-generated one), and drop the now-unused auto token.
+        previous_token = info.get("token")
+        if previous_token and previous_token != token:
+            info["token"] = token
+            try:
+                self._srv.token_manager.revoke(previous_token)
+            except Exception as e:
+                log.debug("Could not revoke superseded auto token: %s", e)
+
         # Audit log
         approver_ip, _ = self._srv._get_client_ip(request)
         perms = info.get("permissions", self._srv.token_manager.DEFAULT_PERMISSIONS())
@@ -208,6 +269,15 @@ class RequestAPI:
 
         info["status"] = "declined"
 
+        # The pre-generated token was never approved - revoke it so it
+        # doesn't linger in the token store.
+        declined_token = info.get("token")
+        if declined_token:
+            try:
+                self._srv.token_manager.revoke(declined_token)
+            except Exception as e:
+                log.debug("Could not revoke declined request token: %s", e)
+
         # Audit log
         decliner_ip, _ = self._srv._get_client_ip(request)
         audit_log.connection_declined(req_id, decliner_ip)
@@ -221,6 +291,7 @@ class RequestAPI:
 
     async def check_request_status(self, request):
         """Client polls to check if their request was approved/declined."""
+        self._prune_requests()
         req_id = request.query.get("request_id", "")
         if not req_id or req_id not in _connection_requests:
             return web.json_response({"error": "Invalid request ID"}, status=404)
