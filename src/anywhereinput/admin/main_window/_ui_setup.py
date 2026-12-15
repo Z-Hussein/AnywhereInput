@@ -23,6 +23,7 @@ from .._status_bar import StatusBar
 from .._settings_panel import SettingsPanel
 from .._activity_log import ActivityLog
 from ._ui_helpers import get_icon_path, make_separator_v, make_empty_state
+from anywhereinput import __version__
 
 
 def setup_ui(window) -> None:
@@ -55,7 +56,7 @@ def setup_ui(window) -> None:
     app_name.setStyleSheet("color: #e2e8f0; background: transparent; border: none;")
     top_layout.addWidget(app_name)
 
-    version_lbl = QLabel("v1.3.0")
+    version_lbl = QLabel(f"v{__version__}")
     version_lbl.setFont(QFont("Sans", 9))
     version_lbl.setStyleSheet("color: #475569; background: transparent; border: none;")
     top_layout.addWidget(version_lbl)
@@ -188,6 +189,17 @@ def setup_ui(window) -> None:
     window.copy_url_btn.clicked.connect(
         lambda: _lazy_import("_server_control", "copy_server_url")(window)
     )
+    overview_layout.addWidget(window.copy_url_btn)
+
+    # QR button - opens a scannable QR image dialog
+    window.qr_btn = QPushButton("QR")
+    window.qr_btn.setFixedSize(30, 18)
+    window.qr_btn.setToolTip("Show a scannable QR code to connect a phone")
+    window.qr_btn.setStyleSheet(window.copy_url_btn.styleSheet())
+    window.qr_btn.clicked.connect(
+        lambda: _lazy_import("_server_control", "show_qr")(window)
+    )
+    overview_layout.addWidget(window.qr_btn)
 
     # URL label for the old reference (used in _copy_server_url, etc.)
     window.url_lbl = window._overview_url_lbl
@@ -417,6 +429,59 @@ def setup_ui(window) -> None:
     window.activity_log = ActivityLog()
     activity_ly.addWidget(window.activity_log)
     window.tabs.addTab(activity_tab, "Activity")
+
+    # ── Chat Tab ─────────────────────────────────────────────────────
+    chat_tab = QWidget()
+    chat_ly = QVBoxLayout(chat_tab)
+    chat_ly.setContentsMargins(8, 8, 8, 8)
+    chat_ly.setSpacing(4)
+
+    window.chat_view = QTextEdit()
+    window.chat_view.setReadOnly(True)
+    window.chat_view.setStyleSheet(
+        "QTextEdit {"
+        "  background: #0d1117;"
+        "  color: #c9d1d9;"
+        "  border: 1px solid #30363d;"
+        "  border-radius: 4px;"
+        "  padding: 4px;"
+        "}"
+    )
+    chat_ly.addWidget(window.chat_view)
+
+    chat_row = QHBoxLayout()
+    window.chat_input = QLineEdit()
+    window.chat_input.setPlaceholderText("Message all connected devices...")
+    window.chat_input.returnPressed.connect(
+        lambda: _lazy_import("_chat_management", "send_chat")(window)
+    )
+    chat_row.addWidget(window.chat_input)
+    chat_file_btn = QPushButton("📎")
+    chat_file_btn.setToolTip("Send a file from this PC to the devices")
+    chat_file_btn.clicked.connect(
+        lambda: _lazy_import("_chat_management", "send_file_from_pc")(window)
+    )
+    chat_row.addWidget(chat_file_btn)
+    chat_files_btn = QPushButton("📂")
+    chat_files_btn.setToolTip("Open the folder with received files")
+    chat_files_btn.clicked.connect(
+        lambda: _lazy_import("_chat_management", "open_receive_folder")(window)
+    )
+    chat_row.addWidget(chat_files_btn)
+    chat_send_btn = QPushButton("Send")
+    chat_send_btn.clicked.connect(
+        lambda: _lazy_import("_chat_management", "send_chat")(window)
+    )
+    chat_row.addWidget(chat_send_btn)
+    chat_ly.addLayout(chat_row)
+
+    chat_hint = QLabel(
+        "Sender names are shown to every device; IP addresses only here."
+    )
+    chat_hint.setStyleSheet("color: #64748b; font-size: 10px;")
+    chat_ly.addWidget(chat_hint)
+
+    window.tabs.addTab(chat_tab, "Chat")
 
     # ── Settings Tab ─────────────────────────────────────────────────
     settings_tab = QWidget()
