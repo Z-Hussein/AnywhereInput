@@ -10,6 +10,11 @@ cd /d "%~dp0..\.." || (
     exit /b 1
 )
 
+REM Optional shortcut argument (used by launch_*.bat):
+REM   run.bat [cloudflare^|tailscale^|pinggy^|zrok2^|local]
+set "TUNNEL=%~1"
+if defined TUNNEL set "AI_ONESHOT=1"
+
 goto :main
 
 REM ── Print banner function ──────────────────────────────────────────────────
@@ -19,7 +24,7 @@ echo.
 echo ░█▀█░█▀█░█░█░█ ░ █░█░█░█▀▀░█▀▄░█▀▀░▀█▀░█▀█░█▀█░█░█░▀█▀
 echo ░█▀█░█░█░░█░░█▄▀▄█░█▀█░█▀▀░█▀▄░█▀▀░░█░░█░█░█▀▀░█░█░░█░
 echo ░▀░▀░▀░▀░░▀░░▀░ ░▀ ▀░▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀░▀░▀░░░▀▀▀░░▀░.com
-echo   AnywhereInput v1.3.0 - Remote Control Your PC
+echo   AnywhereInput v%AI_VERSION% - Remote Control Your PC
 echo         by AnywhereInput.com Github: @Z-Hussein
 echo.
 goto :eof
@@ -27,10 +32,17 @@ goto :eof
 REM ── Main Program ───────────────────────────────────────────────────────────
 :main
 
+REM Read the version from pyproject.toml so the banner never goes stale
+set "AI_VERSION=dev"
+for /f "tokens=2 delims==" %%v in ('findstr /b "version = " pyproject.toml 2^>nul') do set "AI_VERSION=%%v"
+set "AI_VERSION=%AI_VERSION: =%"
+set "AI_VERSION=%AI_VERSION:"=%"
+
 :: ── Check Python ─────────────────────────────────────────────────────────
 python --version >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] Python not found! Please install Python 3.9+ from python.org
+    echo [ERROR] Python not found! Please install Python 3.10+ from python.org
+    echo Make sure to check "Add Python to PATH" during installation.
     pause
     exit /b 1
 )
@@ -62,7 +74,10 @@ if errorlevel 1 (
     )
 )
 
+if defined TUNNEL goto :start_tunnel
+
 :menu
+set "TUNNEL="
 call :print_banner
 echo Select tunnel provider for remote access:
 echo.
@@ -77,73 +92,34 @@ echo [Q] Quit
 echo.
 set /p choice="Enter choice (1-5, S, Q): "
 
-if "%choice%"=="1" goto cloudflare
-if "%choice%"=="2" goto tailscale
-if "%choice%"=="3" goto pinggy
-if "%choice%"=="4" goto zrok2
-if "%choice%"=="5" goto local
-if /I "%choice%"=="S" goto setup
-if /I "%choice%"=="Q" goto quit
-goto menu
+if "%choice%"=="1" set "TUNNEL=cloudflare"
+if "%choice%"=="2" set "TUNNEL=tailscale"
+if "%choice%"=="3" set "TUNNEL=pinggy"
+if "%choice%"=="4" set "TUNNEL=zrok2"
+if "%choice%"=="5" set "TUNNEL=local"
+if defined TUNNEL goto :start_tunnel
+if /I "%choice%"=="S" goto :setup
+if /I "%choice%"=="Q" goto :quit
+goto :menu
 
-:cloudflare
-echo.
-echo [Cloudflare] Starting tunnel...
-python -m anywhereinput.server --tunnel cloudflare
-if %errorlevel% neq 0 (
+:start_tunnel
+call :print_banner
+if /I "%TUNNEL%"=="local" (
+    echo [Local] Starting server ^(no tunnel^)...
+) else (
+    echo [%TUNNEL%] Starting tunnel...
+)
+python -m anywhereinput --tunnel %TUNNEL%
+if errorlevel 1 (
     echo.
     echo [ERROR] Server failed to start (exit code: %errorlevel%)
     echo.
 )
-goto end
-
-:tailscale
-echo.
-echo [Tailscale] Starting tailnet tunnel...
-python -m anywhereinput.server --tunnel tailscale
-if %errorlevel% neq 0 (
-    echo.
-    echo [ERROR] Server failed to start (exit code: %errorlevel%)
-    echo.
-)
-goto end
-
-:pinggy
-echo.
-echo [Pinggy] Starting SSH tunnel...
-python -m anywhereinput.server --tunnel pinggy
-if %errorlevel% neq 0 (
-    echo.
-    echo [ERROR] Server failed to start (exit code: %errorlevel%)
-    echo.
-)
-goto end
-
-:zrok2
-echo.
-echo [Zrok2] Starting tunnel...
-python -m anywhereinput.server --tunnel zrok2
-if %errorlevel% neq 0 (
-    echo.
-    echo [ERROR] Server failed to start (exit code: %errorlevel%)
-    echo.
-)
-goto end
-
-:local
-echo.
-echo [Local] Starting server (no tunnel)...
-python -m anywhereinput.server
-if %errorlevel% neq 0 (
-    echo.
-    echo [ERROR] Server failed to start (exit code: %errorlevel%)
-    echo.
-)
-goto end
+goto :end
 
 :setup
 call scripts\windows\setup.bat
-goto menu
+goto :menu
 
 :quit
 exit /b 0
@@ -152,4 +128,5 @@ exit /b 0
 echo.
 echo Server stopped.
 pause
-goto menu
+if defined AI_ONESHOT exit /b 0
+goto :menu
