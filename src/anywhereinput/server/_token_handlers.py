@@ -2,12 +2,33 @@
 
 from aiohttp import web
 
-from anywhereinput._ip import extract_ip
+from anywhereinput._ip import extract_ip, is_local_origin
 from anywhereinput._constants import WS_CLOSE_KICKED
 from anywhereinput.logging_config import get_audit_logger, get_logger
 
 audit_log = get_audit_logger()
 log = get_logger(__name__)
+
+
+def _expiry_from_body(body: dict) -> str | None:
+    """Resolve an ISO UTC expiry from 'expires_in' (seconds) or 'expires_at'."""
+    from datetime import datetime, timedelta, timezone
+
+    from anywhereinput.auth import parse_expiry
+
+    expires_at = body.get("expires_at")
+    if expires_at:
+        parsed = parse_expiry(expires_at)
+        return parsed.isoformat() if parsed else None
+    expires_in = body.get("expires_in")
+    if expires_in is not None:
+        try:
+            seconds = int(expires_in)
+        except (TypeError, ValueError):
+            return None
+        if seconds > 0:
+            return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+    return None
 
 
 class TokenAPI:
@@ -18,12 +39,22 @@ class TokenAPI:
 
     def _require_localhost(self, request) -> bool:
         ip, _ = self._srv._get_client_ip(request)
-        return str(ip) in ("127.0.0.1", "::1", "localhost")
+        if str(ip) not in ("127.0.0.1", "::1", "localhost"):
+            return False
+        # Browsers attach Origin to cross-origin requests: a web page opened on
+        # this machine must not be able to drive the admin API (the CORS
+        # middleware allows any origin to read responses).
+        origin = request.headers.get("Origin", "")
+        if origin and not is_local_origin(origin):
+            return False
+        return True
 
     async def list_tokens(self, request):
         """Return all active tokens (masked values)."""
         if not self._require_localhost(request):
             return web.json_response({"error": "unauthorized"}, status=403)
+        # Expired tokens are unusable - drop them so the store stays clean.
+        self._srv.token_manager.purge_expired()
         token_list = []
         for tok, info in self._srv.token_manager.tokens.items():
             token_list.append(
@@ -33,6 +64,8 @@ class TokenAPI:
                     "name": info.get("name", "auto-generated"),
                     "created": info.get("created", ""),
                     "permissions": info.get("permissions", []),
+                    "allowed_ips": info.get("allowed_ips", []),
+                    "expires_at": info.get("expires_at"),
                 }
             )
         return web.json_response({"tokens": token_list})
@@ -46,16 +79,34 @@ class TokenAPI:
         except Exception as e:
             log.debug("create_token JSON parse failed: %s", e)
             body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
         name = body.get("name", body.get("label", "manual") or "manual")
         permissions = body.get(
             "permissions", self._srv.token_manager.DEFAULT_PERMISSIONS()
         )
+        if not isinstance(permissions, list):
+            return web.json_response(
+                {"error": "permissions must be a list"}, status=400
+            )
         allowed_ips = body.get("allowed_ips", [])
+        if not isinstance(allowed_ips, list):
+            return web.json_response(
+                {"error": "allowed_ips must be a list"}, status=400
+            )
+        expires_at = _expiry_from_body(body)
+        if expires_at is None and (body.get("expires_at") or body.get("expires_in")):
+            # Don't silently create a never-expiring token when an expiry was asked for.
+            return web.json_response(
+                {"error": "invalid expires_in/expires_at"}, status=400
+            )
         new_token = self._srv.token_manager.generate_token(name=name, length=32)
         # Overwrite default permissions with custom ones
         if new_token in self._srv.token_manager.tokens:
             self._srv.token_manager.tokens[new_token]["permissions"] = permissions
             self._srv.token_manager.tokens[new_token]["allowed_ips"] = allowed_ips
+            if expires_at:
+                self._srv.token_manager.tokens[new_token]["expires_at"] = expires_at
             self._srv.token_manager._save_tokens()
 
         # Audit log
@@ -63,7 +114,12 @@ class TokenAPI:
         audit_log.token_created(new_token, name, permissions, allowed_ips, client_ip)
 
         return web.json_response(
-            {"token": new_token, "name": name, "permissions": permissions},
+            {
+                "token": new_token,
+                "name": name,
+                "permissions": permissions,
+                "expires_at": expires_at,
+            },
             status=201,
         )
 
@@ -93,13 +149,35 @@ class TokenAPI:
             body = await request.json()
         except Exception:
             return web.json_response({"error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
         token_info = self._srv.token_manager.tokens[full_token]
         old_name = token_info.get("name", "")
         old_perms = token_info.get("permissions", [])
         if "name" in body:
             token_info["name"] = body["name"]
         if "permissions" in body:
+            if not isinstance(body["permissions"], list):
+                return web.json_response(
+                    {"error": "permissions must be a list"}, status=400
+                )
             token_info["permissions"] = body["permissions"]
+        if "allowed_ips" in body:
+            if not isinstance(body["allowed_ips"], list):
+                return web.json_response(
+                    {"error": "allowed_ips must be a list"}, status=400
+                )
+            token_info["allowed_ips"] = body["allowed_ips"]
+        if "expires_in" in body or "expires_at" in body:
+            if body.get("expires_at") is None and body.get("expires_in") is None:
+                token_info.pop("expires_at", None)  # never expires
+            else:
+                new_expiry = _expiry_from_body(body)
+                if new_expiry is None:
+                    return web.json_response(
+                        {"error": "invalid expires_in/expires_at"}, status=400
+                    )
+                token_info["expires_at"] = new_expiry
         self._srv.token_manager._save_tokens()
 
         # Audit log for config change
@@ -120,7 +198,7 @@ class TokenAPI:
 
     def register_routes(self, router):
         """Register token routes on the aiohttp router."""
-        if not hasattr(self._srv, 'token_manager') or not self._srv.token_manager:
+        if not hasattr(self._srv, "token_manager") or not self._srv.token_manager:
             log.error("TokenAPI: server has no token_manager")
             return
         router.add_get("/api/tokens", self.list_tokens)
@@ -241,11 +319,15 @@ class TokenAPI:
 
     async def add_blocked_ip(self, request):
         """Add an IP to the global block list (blocks all tokens for that IP)."""
+        if not self._require_localhost(request):
+            return web.json_response({"error": "unauthorized"}, status=403)
         try:
             body = await request.json()
         except Exception:
             return web.json_response({"error": "Invalid JSON"}, status=400)
-        ip = (body or {}).get("ip", "").strip()
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        ip = str(body.get("ip", "")).strip()
         if not ip:
             return web.json_response({"error": "IP is required"}, status=400)
         if ip not in self._srv.token_manager.blocked_ips:
