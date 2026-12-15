@@ -108,7 +108,7 @@ class InfoPanel(QWidget):
                 "Token Management",
                 (
                     "Each token controls what a connected device can do.\n\n"
-                    "• Per-token permissions: move, click, scroll, keyboard, screen_toggle, ping\n"
+                    "• Per-token permissions: move, click, scroll, keyboard, screen_toggle, audio, clipboard, chat, files, ping\n"
                     "• IP allowlists restrict which networks can use the token (CIDR or single host)\n"
                     "• Create, edit, revoke tokens, or remove multiple at once\n"
                     "• Auto-generated 32-char token on each server start - press 'n' in terminal to rotate"
