@@ -11,12 +11,94 @@ permissions:
   actions: read
 
 jobs:
+  quality:
+    name: Lint & Types
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        cache: 'pip'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e ".[dev]"
+
+    - name: Black (formatting)
+      run: black --check src
+
+    - name: Flake8 (lint)
+      run: flake8 src
+
+    - name: Mypy (types)
+      run: mypy src/anywhereinput --ignore-missing-imports
+
+  js:
+    name: JS Checks
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+
+    - name: Syntax-check every client JS file
+      run: |
+        set -e
+        while IFS= read -r -d '' f; do
+          cp "$f" "$RUNNER_TEMP/check.mjs"
+          node --check "$RUNNER_TEMP/check.mjs"
+        done < <(find src/anywhereinput/static -name '*.js' -print0)
+
+    - name: Run client unit tests
+      run: node --test tests/js/
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        cache: 'pip'
+
+    - name: Install system dependencies for pyautogui (Xvfb)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y scrot xvfb
+
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e ".[dev,app]"
+
+    - name: Run tests with coverage
+      run: |
+        xvfb-run -a python -m pytest tests/ -q \
+          --cov=anywhereinput --cov-report=term --cov-report=xml --cov-fail-under=65
+
+    - name: Upload coverage report
+      uses: actions/upload-artifact@v4
+      with:
+        name: coverage-xml
+        path: coverage.xml
+        if-no-files-found: warn
+
   linux:
     name: Linux (headless)
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
 
     steps:
     - uses: actions/checkout@v4
@@ -46,7 +128,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
 
     steps:
     - uses: actions/checkout@v4
@@ -63,5 +145,26 @@ jobs:
         pip install -e ".[dev]"
 
     - name: Run tests (Windows)
+      run: |
+        python -m pytest tests/ -q --tb=short
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        cache: 'pip'
+
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e ".[dev]"
+
+    - name: Run tests
       run: |
         python -m pytest tests/ -q --tb=short
