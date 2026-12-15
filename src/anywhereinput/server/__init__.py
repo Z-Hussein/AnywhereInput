@@ -7,6 +7,7 @@ from .server_ws import WebSocketHandler
 from .server_messages import MessageHandler
 from .server_broadcast import BroadcastManager
 from .server_clients import ClientManager
+from .server_audio import AudioWebSocketHandler
 from .server_lifecycle import ServerLifecycle
 from .server_core import AnywhereInputServer, main
 
@@ -18,6 +19,7 @@ __all__ = [
     "MessageHandler",
     "BroadcastManager",
     "ClientManager",
+    "AudioWebSocketHandler",
     "ServerLifecycle",
     "AnywhereInputServer",
     "main",
