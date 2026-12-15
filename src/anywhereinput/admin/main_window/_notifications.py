@@ -4,6 +4,7 @@ import json
 import logging
 
 from .._connection_notification import ConnectionNotificationWidget
+from .._utils import server_url
 
 log = logging.getLogger("anywhereinput.admin")
 
@@ -12,7 +13,7 @@ def show_connection_notification(window, req_item: dict) -> None:
     """Show a desktop notification with Approve/Decline buttons."""
     client_name = req_item.get("client_name", "Unknown Device")
     client_ip = req_item.get("ip", "unknown")
-    req_id = req_item.get("id")
+    req_id = req_item.get("request_id")
 
     notification = ConnectionNotificationWidget(
         client_name=client_name,
@@ -41,11 +42,11 @@ def approve_request_by_id(window, req_id: str) -> None:
         import urllib.request as urq
 
         port = window.settings_panel.get_params()["port"]
-        payload = json.dumps({"action": "approve"}).encode()
+        payload = json.dumps({}).encode()
         req = urq.Request(
-            f"http://127.0.0.1:{port}/api/requests/{req_id}",
+            server_url(port, f"/api/requests/{req_id}/approve"),
             data=payload,
-            method="POST",
+            method="PATCH",
             headers={"Content-Type": "application/json"},
         )
         with urq.urlopen(req, timeout=5) as resp:
@@ -65,12 +66,9 @@ def decline_request_by_id(window, req_id: str) -> None:
         import urllib.request as urq
 
         port = window.settings_panel.get_params()["port"]
-        payload = json.dumps({"action": "decline"}).encode()
         req = urq.Request(
-            f"http://127.0.0.1:{port}/api/requests/{req_id}",
-            data=payload,
-            method="POST",
-            headers={"Content-Type": "application/json"},
+            server_url(port, f"/api/requests/{req_id}/decline"),
+            method="PATCH",
         )
         with urq.urlopen(req, timeout=5) as resp:
             json.loads(resp.read())
