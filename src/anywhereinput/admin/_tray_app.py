@@ -6,6 +6,7 @@ try:
     from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
     from PyQt6.QtGui import QIcon, QPalette, QColor
     from PyQt6.QtCore import Qt
+
     QT_AVAILABLE = True
 except ImportError:
     QT_AVAILABLE = False
@@ -28,10 +29,15 @@ def _cleanup_and_quit(window, tray_icon=None):
     if _cleaned_up:
         return
     _cleaned_up = True
-    if window._server_thread and window._server_thread.isRunning():
-        window._server_thread.stop()
-        window._server_thread.quit()
-        window._server_thread.wait(3000)
+    thread = window._server_thread
+    if thread and thread.isRunning():
+        thread.stop()
+        thread.quit()
+        if not thread.wait(5000):
+            # Last resort at exit: a running QThread destroyed with its
+            # wrapper aborts the process. Terminate, then wait briefly.
+            thread.terminate()
+            thread.wait(1000)
     from .main_window import stop_auto_refresh
 
     stop_auto_refresh(window)
@@ -44,12 +50,14 @@ def run_admin_app():
     """Entry point for `anywhereinput --app`."""
     if not QT_AVAILABLE:
         from anywhereinput.logging_config import get_logger
-        get_logger(__name__).error("PyQt6 required for admin app. Install via: pip install anywhereinput[app]")
+
+        get_logger(__name__).error(
+            "PyQt6 required for admin app. Install via: pip install anywhereinput[app]"
+        )
         return
 
     from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
-    from PyQt6.QtGui import QIcon, QAction
-    from PyQt6.QtCore import Qt, QThread, pyqtSignal
+    from PyQt6.QtGui import QIcon
 
     from ._main_window import MainWindow, _get_icon_path
 
@@ -83,7 +91,11 @@ def run_admin_app():
         from ._welcome_wizard import WelcomeWizard
 
         wizard = WelcomeWizard()
-        if wizard.exec() == 1:
+        try:
+            accepted = wizard.exec()
+        except KeyboardInterrupt:
+            return
+        if accepted == 1:
             port = wizard.result_port
             tunnel = wizard.result_tunnel
             window.settings_panel.port_spin.setValue(port)
@@ -113,6 +125,21 @@ def run_admin_app():
 
     window._tray_icon = tray_icon
 
+    # Ctrl+C in the console should close the app, not print a traceback.
+    # Qt's event loop is C code, so a short timer gives Python a chance to
+    # run the signal handler.
+    import signal
+
+    from PyQt6.QtCore import QTimer
+
+    def _on_sigint(*_args):
+        _cleanup_and_quit(window, tray_icon)
+
+    signal.signal(signal.SIGINT, _on_sigint)
+    _sigint_timer = QTimer()
+    _sigint_timer.timeout.connect(lambda: None)
+    _sigint_timer.start(200)
+
     def close_event(event):
         _cleanup_and_quit(window, tray_icon)
         event.accept()
@@ -122,4 +149,10 @@ def run_admin_app():
     app.aboutToQuit.connect(lambda: _cleanup_and_quit(window, tray_icon))
 
     window.show()
-    _sys.exit(app.exec())
+    try:
+        exit_code = app.exec()
+    except KeyboardInterrupt:
+        # Fallback if the signal handler could not run in time.
+        _cleanup_and_quit(window, tray_icon)
+        exit_code = 0
+    _sys.exit(exit_code)
