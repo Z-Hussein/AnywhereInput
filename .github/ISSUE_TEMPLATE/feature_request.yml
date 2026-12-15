@@ -1,0 +1,49 @@
+name: 💡 Feature request
+description: Suggest an idea or improvement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Keep in mind the core principle: the client is always the browser
+        page served by the server - no native or companion app required.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the use case, not just the feature.
+      placeholder: "When I switch between my home PC and laptop I have to retype the URL every time..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      placeholder: "Save server profiles in localStorage..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Which area?
+      options:
+        - Client UX
+        - Streaming / performance
+        - Security / auth
+        - Connectivity / tunnels
+        - Admin app
+        - Developer experience
+        - Documentation
+        - Other
+    validations:
+      required: true
