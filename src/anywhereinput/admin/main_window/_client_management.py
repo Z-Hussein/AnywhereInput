@@ -3,6 +3,8 @@
 import json
 import logging
 
+from .._utils import server_url
+
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -24,17 +26,22 @@ def refresh_clients(window) -> None:
         import urllib.request as urq
 
         port = window.settings_panel.get_params()["port"]
-        req = urq.Request(f"http://127.0.0.1:{port}/api/clients")
+        req = urq.Request(server_url(port, "/api/clients"))
         with urq.urlopen(req, timeout=2) as resp:
             data = json.loads(resp.read())
 
-        clients = data.get("clients", [])
-        window._current_clients = clients
-        populate_client_cards(window, clients)
+        apply_clients(window, data.get("clients", []))
 
     except Exception as e:
         window._current_clients = []
         populate_client_cards_error(window, e)
+
+
+def apply_clients(window, clients) -> None:
+    """Update client cards from already-fetched data."""
+    window._current_clients = clients
+    search = getattr(window, "clients_search_input", None)
+    filter_clients(window, search.text() if search else "")
 
 
 def populate_client_cards(window, clients) -> None:
@@ -97,7 +104,7 @@ def make_client_card(window, client) -> QWidget:
     )
     card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
     card.customContextMenuRequested.connect(
-        lambda pos, c=client: client_context_menu(window, pos, c)
+        lambda pos, c=client, w=card: client_context_menu(window, pos, c, w)
     )
     card_layout = QHBoxLayout(card)
     card_layout.setContentsMargins(10, 8, 10, 8)
@@ -134,7 +141,7 @@ def make_client_card(window, client) -> QWidget:
     return card
 
 
-def client_context_menu(window, pos, client) -> None:
+def client_context_menu(window, pos, client, source_widget=None) -> None:
     menu = QMenu(window)
     menu.setStyleSheet(
         "QMenu { background: #1e293b; border: 1px solid #334155; border-radius: 4px; padding: 4px; }"
@@ -166,11 +173,16 @@ def client_context_menu(window, pos, client) -> None:
     if block_act:
         block_act.triggered.connect(lambda: block_client_ip(window, client))
 
-    menu.exec(window.clients_scroll.viewport().mapToGlobal(pos))
+    # pos is relative to the card that requested the menu, not the viewport.
+    if source_widget is not None:
+        anchor = source_widget.mapToGlobal(pos)
+    else:
+        anchor = window.clients_scroll.viewport().mapToGlobal(pos)
+    menu.exec(anchor)
 
 
 def copy_to_clipboard(window, text: str, label: str) -> None:
-    qapp = QApplication.instance()
+    qapp: QApplication | None = QApplication.instance()
     if qapp is None:
         return
     cb = qapp.clipboard()  # type: ignore[attr-defined]
@@ -198,12 +210,12 @@ def kick_client(window, client: dict) -> None:
 
         port = window.settings_panel.get_params()["port"]
         req = urq.Request(
-            f"http://127.0.0.1:{port}/api/clients/{client_id}/kick",
+            server_url(port, f"/api/clients/{client_id}/kick"),
             method="POST",
             headers={"Content-Type": "application/json"},
         )
         with urq.urlopen(req, timeout=5) as resp:
-            result = json.loads(resp.read())
+            json.loads(resp.read())
         window.statusBar().showMessage(f"Kicked {ip}", 3000)
         refresh_clients(window)
     except Exception as e:
@@ -228,7 +240,7 @@ def block_client_ip(window, client: dict) -> None:
         port = window.settings_panel.get_params()["port"]
         payload = json.dumps({"ip": ip}).encode()
         req = urq.Request(
-            f"http://127.0.0.1:{port}/api/blocked-ips",
+            server_url(port, "/api/blocked-ips"),
             data=payload,
             method="POST",
             headers={"Content-Type": "application/json"},
