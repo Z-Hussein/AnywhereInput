@@ -6,6 +6,7 @@ import secrets
 from typing import Dict
 
 from anywhereinput._constants import DEFAULT_PORT
+from ._utils import server_url
 from PyQt6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -75,7 +76,17 @@ class ApprovalDialog(QDialog):
         # Permission checkboxes
         perm_group = QGroupBox("Permissions")
         perm_ly = QVBoxLayout(perm_group)
-        default_perms = ["move", "click", "scroll", "keyboard", "screen_toggle"]
+        default_perms = [
+            "move",
+            "click",
+            "scroll",
+            "keyboard",
+            "screen_toggle",
+            "audio",
+            "clipboard",
+            "chat",
+            "files",
+        ]
         self.perm_checks: Dict[str, QCheckBox] = {}
         for p in default_perms:
             cb = QCheckBox(p)
@@ -158,7 +169,7 @@ class ApprovalDialog(QDialog):
 
                     data = json.dumps({"name": name, "permissions": perms}).encode()
                     req_urq = urq.Request(
-                        f"http://127.0.0.1:{self._port}/api/tokens",
+                        server_url(self._port, "/api/tokens"),
                         data=data,
                         headers={"Content-Type": "application/json"},
                         method="POST",
@@ -179,21 +190,10 @@ class ApprovalDialog(QDialog):
                         "Custom token must be at least 8 characters.",
                     )
                     return
+                # The approve endpoint registers this token (with the chosen
+                # permissions) - creating another one here would leave an
+                # orphan token nobody knows the value of.
                 self._custom_token = tok_val
-                try:
-                    import urllib.request as urq
-
-                    data = json.dumps({"name": name, "permissions": perms}).encode()
-                    req_urq = urq.Request(
-                        f"http://127.0.0.1:{self._port}/api/tokens",
-                        data=data,
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urq.urlopen(req_urq, timeout=5) as resp:
-                        json.loads(resp.read())
-                except Exception as e:
-                    self.log.debug("Create token for approval failed: %s", e)
             self._permissions = perms if not tok_val else perms
         else:
             self._custom_token = ""
