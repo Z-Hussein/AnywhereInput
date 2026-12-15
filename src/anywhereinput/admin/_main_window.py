@@ -53,11 +53,13 @@ class MainWindow(QMainWindow):
         self._current_tokens = []
         self._server_start_time = None
         self._tunnel_url = None
+        self._session_token = ""
         self._server_thread = None
-        self._auto_refresh_timer = None
+        self._auto_refresh_worker = None
         self._last_params = None
         self._active_notifications = []
         self._pending_count = 0
+        self._last_chat_seq = 0
         self._notified_request_ids = set()
         self._info_dialog = None
         self._tray_icon = None
@@ -162,4 +164,4 @@ class MainWindow(QMainWindow):
         show_info(self)
 
     def _open_config_folder(self):
-        open_config_folder(self)
+        open_config_folder()
