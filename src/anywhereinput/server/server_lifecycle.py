@@ -6,7 +6,7 @@ import os
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 if TYPE_CHECKING:
     from .server_core import AnywhereInputServer
@@ -21,6 +21,48 @@ log = get_logger(__name__)
 audit_log = get_audit_logger()
 
 
+def _lan_ip() -> str:
+    """Best-effort LAN address for QR links.
+
+    A QR code is meant for *another* device - encoding 127.0.0.1 would make
+    the phone connect to itself.
+    """
+    import socket
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            # UDP connect sends no packets; it just selects the route's source IP.
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "127.0.0.1"
+
+
+def _is_elevated() -> bool:
+    """True when the process runs as Administrator (Windows) or root."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+        return hasattr(os, "geteuid") and os.geteuid() == 0
+    except Exception:
+        return False
+
+
+def _warn_if_elevated() -> None:
+    """Running elevated widens what a compromised session can control."""
+    if _is_elevated():
+        log.warning(
+            "⚠️  Running with elevated privileges (Administrator/root). "
+            "AnywhereInput only needs your normal desktop session - "
+            "consider restarting without elevation."
+        )
+
+
 class ServerLifecycle:
     """Manages server start/stop, tunnels, and token rotation."""
 
@@ -33,6 +75,8 @@ class ServerLifecycle:
         self._tunnel_cooldown_ms: float = 60_000
         self._tunnel_last_failure: float = 0.0
         self._tunnel_provider: Optional[str] = None
+        self._tunnel_bind_host: str = ""
+        self._tunnel_on_url: Optional[Callable[[str], None]] = None
 
     async def start(self, tunnel_provider: Optional[str] = None) -> None:
         """Start the server with optional tunnel provider.
@@ -43,6 +87,7 @@ class ServerLifecycle:
         """
         self.server._running = True
         self.server._event_loop = asyncio.get_running_loop()
+        _warn_if_elevated()
         self.server.mouse_worker.start()
         token = self.server.token_manager.generate_token()
 
@@ -52,13 +97,22 @@ class ServerLifecycle:
 
         self.server.runner = web.AppRunner(self.server.app)
         await self.server.runner.setup()
-        site = web.TCPSite(self.server.runner, bind_host, self.server.port)
+        ssl_context = None
+        if getattr(self.server, "https", False):
+            from ..tls import make_ssl_context
+
+            ssl_context = make_ssl_context(str(bind_host))
+            log.info("[TLS] Serving HTTPS with a self-signed certificate")
+        site = web.TCPSite(
+            self.server.runner, bind_host, self.server.port, ssl_context=ssl_context
+        )
         await site.start()
 
         if self.server.screen.enabled:  # type: ignore[attr-defined]
             valid_frames = 0
+            running_loop = asyncio.get_running_loop()
             for _i in range(3):
-                test_frame = await asyncio.get_event_loop().run_in_executor(
+                test_frame = await running_loop.run_in_executor(
                     None, self.server.screen.capture  # type: ignore[attr-defined]
                 )
                 if test_frame is not None and len(test_frame) > 100:
@@ -86,7 +140,15 @@ class ServerLifecycle:
         local_display_host = (
             "127.0.0.1" if bind_host in ("0.0.0.0", "::") else bind_host
         )
-        local_url = f"http://{local_display_host}:{self.server.port}"
+        scheme = "https" if getattr(self.server, "https", False) else "http"
+        local_url = f"{scheme}://{local_display_host}:{self.server.port}"
+        # QR codes are scanned from another device, so use the LAN address
+        # whenever the server listens on all interfaces.
+        qr_local_url = local_url
+        if bind_host in ("0.0.0.0", "::"):
+            lan_ip = _lan_ip()
+            if lan_ip and lan_ip != "127.0.0.1":
+                qr_local_url = f"{scheme}://{lan_ip}:{self.server.port}"
         log.info("\nAnywhereInput Server Started")
         if bind_host != self.server.host:
             log.info(
@@ -138,6 +200,11 @@ class ServerLifecycle:
                 log.info("  Remote Access Link: %s", tunnel_link)
                 display_qr(url, token)
 
+            # Remember how the tunnel was started so the watcher can restart it.
+            self._tunnel_provider = tunnel_provider
+            self._tunnel_bind_host = bind_host
+            self._tunnel_on_url = on_url
+
             for attempt in range(1, max_attempts + 1):
                 ok = self.server.tunnel_manager.start(
                     tunnel_provider, bind_host, self.server.port, on_url
@@ -176,12 +243,14 @@ class ServerLifecycle:
                 local_link = f"{local_url}/static/client.html?token={token}"
                 log.info("\nLocal Access Link (no tunnel available):")
                 log.info("  %s", local_link)
-                display_qr(local_url, token)
+                display_qr(qr_local_url, token)
+            else:
+                self.server.spawn(self._watch_tunnel())
         else:
             local_link = f"{local_url}/static/client.html?token={token}"
             log.info("\nLocal Access Link:")
             log.info("  %s", local_link)
-            display_qr(local_url, token)
+            display_qr(qr_local_url, token)
 
         log.info("\nCommands:")
         log.info("  Press n to rotate token")
@@ -192,10 +261,26 @@ class ServerLifecycle:
         self.server._ping_check_task = asyncio.create_task(
             self.server.clients_mgr.ping_check_loop()
         )
+        if self.server.audio.enabled:
+            if not self.server.audio.available:
+                log.info(
+                    "  Audio: enabled but the [audio] extra is not installed - video only"
+                )
+            elif self.server.audio.start():
+                log.info(
+                    "  Audio: streaming (%d Hz, %d ch)",
+                    self.server.audio.sample_rate,
+                    self.server.audio.channels,
+                )
+            else:
+                log.warning("  Audio: enabled but capture could not start")
+        self.server._audio_task = asyncio.create_task(
+            self.server.audio_ws.broadcast_loop()
+        )
 
         # Token rotation via background thread
         self_ref = self.server
-        current_loop = asyncio.get_event_loop()
+        current_loop = asyncio.get_running_loop()
 
         def _rotate_loop() -> None:
             """Poll stdin for token rotation request.
@@ -244,6 +329,43 @@ class ServerLifecycle:
 
         await asyncio.Event().wait()
 
+    async def _watch_tunnel(self, interval: float = 10.0) -> None:
+        """Restart the tunnel once if its process dies while the server runs.
+
+        Without this the tunnel URL silently goes dead while the app keeps
+        showing it. Only one automatic restart is attempted per server run.
+        """
+        tunnel_manager = self.server.tunnel_manager
+        restarted = False
+        while self.server._running:
+            await asyncio.sleep(interval)
+            proc = tunnel_manager.active_tunnel
+            if proc is None:
+                return  # provider without a process (e.g. tailscale) or stopped
+            if proc.poll() is None:
+                continue
+            log.warning("⚠️ Tunnel process exited (code %s)", proc.returncode)
+            tunnel_manager.stop()
+            if restarted:
+                log.error("Tunnel exited again - not restarting until server restart")
+                return
+            restarted = True
+            provider = self._tunnel_provider
+            on_url = self._tunnel_on_url
+            if provider is None or on_url is None:
+                return  # tunnel was never fully started - nothing to restart
+            ok = tunnel_manager.start(
+                provider,
+                self._tunnel_bind_host,
+                self.server.port,
+                on_url,
+            )
+            if ok:
+                log.info("Tunnel restarted")
+            else:
+                log.error("Tunnel restart failed - remote access is down")
+                return
+
     async def stop(self, restart: bool = False) -> None:
         """Stop the server gracefully.
 
@@ -281,12 +403,24 @@ class ServerLifecycle:
             self.server._pong_timestamps.clear()
 
         self.server.mouse_worker.stop()
+        self.server.audio.stop()
+        cancelled = []
         if self.server._capture_task:
             self.server._capture_task.cancel()
+            cancelled.append(self.server._capture_task)
             self.server._capture_task = None
         if self.server._ping_check_task:
             self.server._ping_check_task.cancel()
+            cancelled.append(self.server._ping_check_task)
             self.server._ping_check_task = None
+        if self.server._audio_task:
+            self.server._audio_task.cancel()
+            cancelled.append(self.server._audio_task)
+            self.server._audio_task = None
+        # Await cancellation so tasks can't emit "destroyed but pending"
+        # warnings or touch resources after teardown.
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
         self.server.token_manager.clear_tokens()
         self.server.tunnel_manager.stop()
         if self.server.runner:
