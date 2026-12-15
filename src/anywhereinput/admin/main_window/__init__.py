@@ -15,6 +15,7 @@ from ._server_control import (  # noqa: F401
     copy_server_url,
     reset_copy_button,
     open_in_browser,
+    show_qr,
     start_auto_refresh,
     stop_auto_refresh,
     auto_refresh_tick,
