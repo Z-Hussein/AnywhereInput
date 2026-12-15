@@ -5,8 +5,8 @@ import logging
 import os
 import threading
 import time
-from abc import ABC, abstractmethod
-from typing import Callable, List, Optional, TYPE_CHECKING
+from abc import ABC
+from typing import Any, Callable, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from PIL import Image, ImageDraw
@@ -22,23 +22,38 @@ else:
     except ImportError:
         pyautogui = None
 
+try:
+    import mss
+except ImportError:
+    mss = None  # type: ignore[assignment]
+
 from .models import CaptureEngineState, CaptureStats, MonitorInfo
-from .utils import _draw_cursor, _windows_dpi_scale
+from .utils import _draw_cursor
 
 logger = logging.getLogger(__name__)
 
 
 class ScreenCaptureBackend(ABC):
     """
-    Abstract base class for platform-specific screen capture backends.
+    Base class for platform-specific screen capture backends.
 
-    All backends inherit shared fault-tolerance logic:
+    All backends share the full capture implementation:
     - State machine (HEALTHY/DEGRADED/REBUILDING/FAILED/OFFLINE)
     - Auto-rebuild with exponential backoff
     - PIL ImageGrab fallback when primary backend fails
     - Cursor overlay drawing
     - Monitor tracking with auto-switching
+
+    Platform subclasses only override the small coordinate hooks below.
     """
+
+    # Shown in log messages ("Windows ScreenCapture rebuilt OK").
+    PLATFORM_NAME = "Screen"
+
+    # Capture resources (set by _build_engine/_teardown)
+    _sct: Any
+    _sct_thread_id: Optional[int]
+    _monitors: List[MonitorInfo]
 
     # Rebuild thresholds
     MAX_CONSECUTIVE_FAILURES = 3
@@ -83,42 +98,340 @@ class ScreenCaptureBackend(ABC):
         # Platform-specific init
         self._build_engine()
 
-    # ─── Abstract Methods (implemented by each backend) ─────────────────
+    # ─── Platform Hooks (override in subclasses) ────────────────────────
 
-    @abstractmethod
+    def _cursor_relative_to(
+        self, mon: MonitorInfo, cpx: int, cpy: int
+    ) -> tuple[int, int]:
+        """Cursor position relative to *mon* in monitor coordinate space."""
+        return cpx - mon.left, cpy - mon.top
+
+    def _cursor_for_monitor_match(self, x: int, y: int) -> tuple[int, int]:
+        """Normalize pyautogui cursor coordinates before monitor hit-testing."""
+        return x, y
+
+    # ─── Engine Lifecycle (shared implementation) ───────────────────────
+
     def _build_engine(self) -> bool:
         """Build or rebuild the capture pipeline. Return True on success."""
-        pass
+        self.state = CaptureEngineState.REBUILDING
+        self._stats.rebuilds_attempted += 1
+        try:
+            self._teardown()
+            # mss >= 10 deprecates the lowercase factory in favor of MSS.
+            self._sct = (getattr(mss, "MSS", mss.mss))()
+            self._sct_thread_id = threading.get_ident()
+            raw_monitors = list(self._sct.monitors)
 
-    @abstractmethod
+            # Validate and normalize monitors
+            valid = []
+            for m in raw_monitors:
+                left, top, w, h = (
+                    m.get("left"),
+                    m.get("top"),
+                    m.get("width"),
+                    m.get("height"),
+                )
+                if any(v is None for v in (left, top, w, h)):
+                    continue
+                if not isinstance(w, (int, float)) or not isinstance(h, (int, float)):
+                    continue
+                if w <= 0 or h <= 0:
+                    continue
+                assert (
+                    left is not None
+                    and top is not None
+                    and w is not None
+                    and h is not None
+                )
+                m["left"], m["top"], m["width"], m["height"] = (
+                    int(left),
+                    int(top),
+                    int(w),
+                    int(h),
+                )
+                valid.append(m)
+
+            # Deduplicate
+            seen = set()
+            unique = []
+            for m in valid:
+                key = (m["left"], m["top"], m["width"], m["height"])
+                if key not in seen and m["width"] >= 100 and m["height"] >= 100:
+                    seen.add(key)
+                    unique.append(m)
+
+            self._monitors = [
+                MonitorInfo(
+                    i, m["left"], m["top"], m["width"], m["height"], primary=(i == 1)
+                )
+                for i, m in enumerate(unique)
+                if unique
+            ] or [MonitorInfo(0, 0, 0, 1920, 1080, primary=True)]
+            self._current_monitor = 1 if len(self._monitors) > 1 else 0
+
+            if not self._validate_engine():
+                raise RuntimeError("Engine validation failed")
+
+            self._stats.consecutive_failures = 0
+            self._stats.rebuilds_succeeded += 1
+            self._rebuild_backoff = self.REBUILD_BACKOFF_BASE
+            self._fallback_mode = False
+            self._handle_cross_thread_verified = False
+            self._sct_thread_id = threading.get_ident()
+            self.state = CaptureEngineState.HEALTHY
+            logger.info(
+                f"{self.PLATFORM_NAME} ScreenCapture rebuilt OK: "
+                f"{self.monitor_count} monitor(s)"
+            )
+            return True
+        except Exception as e:
+            self._stats.last_error = f"{type(e).__name__}: {e}"
+            self._stats.consecutive_failures += 1
+            self._rebuild_backoff = min(
+                self._rebuild_backoff * 2, self.REBUILD_BACKOFF_MAX
+            )
+            if self._stats.consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES:
+                self.state = CaptureEngineState.FAILED
+            else:
+                self.state = CaptureEngineState.DEGRADED
+            return False
+
     def _teardown(self) -> None:
         """Release all capture resources."""
-        pass
+        if hasattr(self, "_sct") and self._sct:
+            try:
+                self._sct.close()
+            except Exception as e:
+                logger.debug("mss close failed: %s", e)
+            self._sct = None
+        self._sct_thread_id = None
+        self._monitors = []
+        self._fallback_mode = False
+        self._handle_cross_thread_verified = False
 
-    @abstractmethod
     def _validate_engine(self) -> bool:
         """Run a test capture to verify the engine works."""
-        pass
+        if not self._sct or not self._monitors:
+            return False
+        try:
+            test_mon = (
+                self._monitors[1] if len(self._monitors) > 1 else self._monitors[0]
+            )
+            screenshot = self._sct.grab(
+                {
+                    "left": test_mon.left,
+                    "top": test_mon.top,
+                    "width": test_mon.width,
+                    "height": test_mon.height,
+                }
+            )
+            raw = getattr(screenshot, "raw", None)
+            if raw is not None and len(raw) > 0:
+                # Count zeros in-place over a sample - no 4KB copy per frame.
+                sample_len = min(4000, len(raw))
+                if (
+                    raw.count(b"\x00", 0, sample_len) / sample_len
+                    > self.BLACK_FRAME_THRESHOLD
+                ):
+                    logger.warning("Validation detected black frame")
+                    return False
+            if pyautogui is not None:
+                try:
+                    if self._pyautogui_lock is not None:
+                        with self._pyautogui_lock:
+                            pyautogui.position()
+                    else:
+                        pyautogui.position()
+                    return True
+                except Exception as e:
+                    logger.debug("pyautogui position check failed: %s", e)
+                    return False
+            return True
+        except Exception as e:
+            logger.debug(f"Validation failed: {e}")
+            return False
 
-    @abstractmethod
     def _capture_frame(self) -> Optional[bytes]:
         """Capture a single frame. Return JPEG bytes or None on failure."""
-        pass
+        if not self._sct:
+            return None
+        current_tid = threading.get_ident()
+        if self._sct_thread_id is None:
+            if not self._attempt_rebuild():
+                return None
+        elif (
+            not self._handle_cross_thread_verified
+            and self._sct_thread_id != current_tid
+        ):
+            if not self._attempt_rebuild():
+                return None
+            if self._sct is None:
+                return None
 
-    @abstractmethod
+        try:
+            mon = self._get_active_monitor()
+            if not mon.width or not mon.height:
+                logger.warning("Capture target has invalid geometry")
+                if not self._attempt_rebuild():
+                    return self._fallback_capture()
+                return None
+
+            screenshot = self._sct.grab(
+                {
+                    "left": mon.left,
+                    "top": mon.top,
+                    "width": mon.width,
+                    "height": mon.height,
+                }
+            )
+
+            raw = screenshot.raw
+            sample_len = min(4000, len(raw))
+            is_headless = len(raw) < 100000
+            if (
+                not is_headless
+                and sample_len > 0
+                and raw.count(b"\x00", 0, sample_len) / sample_len
+                > self.BLACK_FRAME_THRESHOLD
+            ):
+                logger.warning("Post-capture detected black frame")
+                self._stats.consecutive_failures += 1
+                if self._should_rebuild(RuntimeError("Black frame")):
+                    self._attempt_rebuild()
+                return None
+
+            img = Image.frombytes(
+                "RGB", screenshot.size, screenshot.bgra, "raw", "BGRX"
+            )
+
+            try:
+                if pyautogui is not None:
+                    if self._pyautogui_lock is not None:
+                        with self._pyautogui_lock:
+                            cpx, cpy = pyautogui.position()
+                    else:
+                        cpx, cpy = pyautogui.position()
+                    rel_x, rel_y = self._cursor_relative_to(mon, cpx, cpy)
+                    if 0 <= rel_x < mon.width and 0 <= rel_y < mon.height:
+                        draw = ImageDraw.Draw(img)
+                        _draw_cursor(draw, rel_x, rel_y)
+            except Exception as e:
+                logger.debug("cursor drawing failed: %s", e)
+
+            if self.scale != 1.0:
+                new_size = (int(img.width * self.scale), int(img.height * self.scale))
+                img = img.resize(new_size, Image.Resampling.NEAREST)
+
+            buffer = io.BytesIO()
+            img.save(
+                buffer,
+                format="JPEG",
+                quality=self.quality,
+                progressive=False,
+                subsampling=1,
+                optimize=False,
+            )
+            data = buffer.getvalue()
+
+            self._stats.frames_captured += 1
+            now = time.time()
+            self._stats.last_success_time = now
+            self._record_frame_time(now)
+            if self._stats.consecutive_failures > 0:
+                self._stats.consecutive_failures = 0
+                if self.state != CaptureEngineState.HEALTHY:
+                    self.state = CaptureEngineState.HEALTHY
+            if self.state == CaptureEngineState.HEALTHY:
+                self._handle_cross_thread_verified = True
+            return data
+        except Exception as e:
+            self._stats.frames_failed += 1
+            self._stats.consecutive_failures += 1
+            self._stats.last_error = f"{type(e).__name__}: {e}"
+            logger.warning(f"Capture failed: {e}")
+            self._sct = None
+            self._sct_thread_id = None
+            if self._should_rebuild(e):
+                self._attempt_rebuild()
+            return None
+
+    def _record_frame_time(self, ts: float) -> float:
+        """Delegate real-time FPS tracking to CaptureStats."""
+        return self._stats.record_frame_time(ts)
+
     def _get_active_monitor(self) -> MonitorInfo:
         """Get the monitor to capture from (with auto-tracking)."""
-        pass
+        if self._monitor_index is not None:
+            idx = (
+                max(1, min(self._monitor_index, len(self._monitors) - 1))
+                if self._monitors
+                else 1
+            )
+            return (
+                self._monitors[idx]
+                if idx < len(self._monitors)
+                else MonitorInfo(0, 0, 0, 1920, 1080)
+            )
 
-    @abstractmethod
+        try:
+            if pyautogui is not None:
+                if self._pyautogui_lock is not None:
+                    with self._pyautogui_lock:
+                        cursor_x, cursor_y = pyautogui.position()
+                else:
+                    cursor_x, cursor_y = pyautogui.position()
+            else:
+                raise RuntimeError("pyautogui not available")
+        except Exception as e:
+            logger.debug("pyautogui position failed, using fallback monitor: %s", e)
+            if self._monitors and self._current_monitor < len(self._monitors):
+                return self._monitors[self._current_monitor]
+            return MonitorInfo(0, 0, 0, 1920, 1080)
+
+        cursor_x, cursor_y = self._cursor_for_monitor_match(cursor_x, cursor_y)
+
+        for i, mon in enumerate(self._monitors[1:], start=1):
+            if (
+                mon.left <= cursor_x < mon.left + mon.width
+                and mon.top <= cursor_y < mon.top + mon.height
+            ):
+                self._current_monitor = i
+                return mon
+
+        if len(self._monitors) > 1:
+            return self._monitors[1]
+        if self._monitors:
+            return self._monitors[0]
+        return MonitorInfo(0, 0, 0, 1920, 1080)
+
     def get_monitor_info(self) -> List[MonitorInfo]:
         """Return info about all monitors."""
-        pass
+        if not self._monitors and self.state != CaptureEngineState.REBUILDING:
+            self._attempt_rebuild()
+        return self._monitors
 
-    @abstractmethod
     def set_monitor(self, index: int = 0) -> bool:
         """Switch to a specific monitor (0 = auto-track)."""
-        pass
+        if index == 0:
+            self._monitor_index = None
+            return True
+        if not self._monitors or len(self._monitors) <= max(1, index):
+            if self.state != CaptureEngineState.REBUILDING:
+                self._attempt_rebuild()
+        if self._monitors and 1 <= index < len(self._monitors):
+            self._monitor_index = index
+            self._current_monitor = index
+            return True
+        if (
+            self._attempt_rebuild()
+            and self._monitors
+            and 1 <= index < len(self._monitors)
+        ):
+            self._monitor_index = index
+            self._current_monitor = index
+            return True
+        return False
 
     # ─── Properties ──────────────────────────────────────────────────────
 
@@ -170,7 +483,7 @@ class ScreenCaptureBackend(ABC):
     def fps_estimate(self) -> float:
         """Get real-time FPS estimate from recent capture timestamps.
         Returns 0.0 if no frames captured in the last 5 seconds."""
-        fps = self._stats.record_frame_time(time.time())
+        fps = self._stats.estimate_fps()
         # If we have a valid estimate, return it rounded
         if fps > 0:
             return round(fps)
@@ -271,9 +584,7 @@ class ScreenCaptureBackend(ABC):
                             cpx, cpy = pyautogui.position()
                     else:
                         cpx, cpy = pyautogui.position()
-                    # DPI-aware: convert physical coords to logical
-                    rel_x = int((cpx - mon.left) / _windows_dpi_scale)
-                    rel_y = int((cpy - mon.top) / _windows_dpi_scale)
+                    rel_x, rel_y = self._cursor_relative_to(mon, cpx, cpy)
                     if 0 <= rel_x < mon.width and 0 <= rel_y < mon.height:
                         draw = ImageDraw.Draw(img)
                         _draw_cursor(draw, rel_x, rel_y)
@@ -286,7 +597,7 @@ class ScreenCaptureBackend(ABC):
 
             buffer = io.BytesIO()
             img.save(
-                buffer, format="JPEG", quality=max(20, self.quality - 20), optimize=True
+                buffer, format="JPEG", quality=max(20, self.quality - 20), optimize=False
             )
             return buffer.getvalue()
         except Exception as e:
@@ -311,7 +622,6 @@ class ScreenCaptureBackend(ABC):
         if self.state == CaptureEngineState.REBUILDING:
             return None
 
-        # Delegate to platform-specific capture
         return self._capture_frame()
 
     # ─── Lifecycle ───────────────────────────────────────────────────────
