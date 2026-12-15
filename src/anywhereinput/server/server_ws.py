@@ -22,6 +22,55 @@ from .._constants import (
 log = get_logger(__name__)
 audit = get_audit_logger()
 
+# Hostname suffixes of tunnel providers whose public URLs may front the server.
+_TRUSTED_ORIGIN_SUFFIXES = (
+    "trycloudflare.com",
+    "try.cf.net",
+    "pinggy.io",
+    "pinggy.net",
+    "pinggy-free.link",
+    "pinggy.link",
+    "zrok.io",
+    "zrok.net",
+)
+
+
+def _host_from_authority(value: str) -> str:
+    """Extract a lowercase hostname from 'host[:port]' or '[v6][:port]'."""
+    value = value.strip()
+    if value.startswith("["):
+        end = value.find("]")
+        return value[1:end].lower() if end > 0 else ""
+    if value.count(":") == 1:
+        return value.rsplit(":", 1)[0].lower()
+    return value.lower()
+
+
+def _origin_host(origin: str) -> str:
+    """Extract the hostname from an Origin header value."""
+    rest = origin.split("://", 1)[1] if "://" in origin else origin
+    rest = rest.split("/", 1)[0]
+    return _host_from_authority(rest)
+
+
+def origin_allowed(origin: str, host_header: str, scheme: str = "http") -> bool:
+    """Validate a WebSocket Origin header (CSRF protection)."""
+    if not origin:
+        return True
+    origin_host = _origin_host(origin)
+    if origin_host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    if origin_host and any(
+        origin_host == suffix or origin_host.endswith("." + suffix)
+        for suffix in _TRUSTED_ORIGIN_SUFFIXES
+    ):
+        return True
+    if host_header and origin_host == _host_from_authority(host_header):
+        return True
+    if not host_header and scheme != "https":
+        return True
+    return False
+
 
 class WebSocketHandler:
     """Handles WebSocket connections, authentication, and message dispatch."""
@@ -44,34 +93,11 @@ class WebSocketHandler:
         # Origin validation to prevent CSRF on WebSocket
         origin = request.headers.get("Origin", "")
         host_header = request.headers.get("Host", "")
-        if origin:
-            allowed = False
-
-            if any(
-                t in origin.lower() for t in ("trycloudflare.com", "pinggy", "zrok")
-            ):
-                allowed = True
-            elif origin.startswith(
-                (
-                    "http://localhost",
-                    "http://127.0.0.1",
-                    "https://localhost",
-                    "https://127.0.0.1",
-                )
-            ):
-                allowed = True
-            elif host_header:
-                base_host = host_header.split(":")[0]
-                origin_host = (
-                    origin.split("://")[1].split(":")[0] if "://" in origin else ""
-                )
-                if origin_host == base_host:
-                    allowed = True
-            elif not request.scheme or request.scheme != "https":
-                allowed = True
-
-            if not allowed:
-                return web.Response(status=403, text="Origin not allowed")  # type: ignore[return-value]
+        if not origin_allowed(origin, host_header, request.scheme):
+            log.warning(
+                "[WS] Rejected origin %r (host=%r)", origin, host_header or "none"
+            )
+            return web.Response(status=403, text="Origin not allowed")  # type: ignore[return-value]
 
         client_ip, client_port = self.server._get_client_ip(request)
         log.info(
@@ -126,7 +152,13 @@ class WebSocketHandler:
                     "auth",
                     "handshake",
                 ) or not self.server.token_manager.validate(token, client_ip=client_ip):
-                    await ws.send_json({"type": "error", "message": "Invalid token"})
+                    await ws.send_json(
+                        {
+                            "type": "error",
+                            "code": "invalid_token",
+                            "message": "Invalid token",
+                        }
+                    )
                     # Audit log: token validation failed
                     audit.token_validated(
                         token, client_ip, success=False, reason="invalid_token_or_type"
@@ -157,12 +189,23 @@ class WebSocketHandler:
             from platform import system as _platform_system
 
             server_os = _platform_system().lower()
-            await ws.send_json({"type": "auth_ok", "server_os": server_os})
+            from .server_files import max_file_bytes
+
+            await ws.send_json(
+                {
+                    "type": "auth_ok",
+                    "server_os": server_os,
+                    "audio": self.server.audio.available,
+                    # The client pre-checks uploads against the real limit.
+                    "max_file_bytes": max_file_bytes(),
+                }
+            )
         except Exception as e:
             try:
                 await ws.send_json(
                     {
                         "type": "error",
+                        "code": "auth_failed",
                         "message": f"Authentication failed: {e}",
                     }
                 )
@@ -204,12 +247,37 @@ class WebSocketHandler:
                         await ws.send_json(
                             {
                                 "type": "error",
+                                "code": "invalid_json",
                                 "message": f"Invalid message format: {json_err}",
                             }
                         )
                         continue
+                    if not isinstance(data, dict):
+                        log.warning(
+                            "[WS] Ignoring non-object JSON message (%s)",
+                            type(data).__name__,
+                        )
+                        await ws.send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_message",
+                                "message": "Invalid message: expected a JSON object",
+                            }
+                        )
+                        continue
                     self.server._pong_timestamps[ws] = time.time()
-                    self.server.messages.handle(ws, data)
+                    try:
+                        self.server.messages.handle(ws, data)
+                    except Exception as handle_err:
+                        # One malformed message must never kill the connection.
+                        log.exception("[WS] Message handling failed: %s", handle_err)
+                        await ws.send_json(
+                            {
+                                "type": "error",
+                                "code": "message_failed",
+                                "message": f"Message handling failed: {handle_err}",
+                            }
+                        )
                 elif msg.type == aiohttp.WSMsgType.ERROR:
                     log.warning("[WS] Error: %s", ws.exception())
         except asyncio.CancelledError:
@@ -238,7 +306,9 @@ class WebSocketHandler:
         await self.server.clients_mgr.unregister(ws)
 
         # Audit log: client disconnected
-        audit.client_disconnected(client_ip, token, client_id, reason=ws.exception())
+        audit.client_disconnected(
+            client_ip, token, client_id, reason=str(ws.exception() or "")
+        )
 
         log.info(
             "[WS] Client disconnected (%s). Total: %d",
