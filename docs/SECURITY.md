@@ -1,5 +1,13 @@
 # Security Guide
 
+## Reporting a Vulnerability
+
+Please **do not** open a public issue for security problems. Use GitHub's
+private reporting at
+<https://github.com/z-hussein/AnywhereInput/security/advisories/new>,
+including reproduction steps and the affected version. You can expect an
+acknowledgement within a few days; fixes and credit are coordinated with you.
+
 ## Token Authentication
 - A new 32-character random token is generated on every server start
 - All previous tokens are **cleared on startup** - zero-trust, fresh session every restart
@@ -14,7 +22,19 @@ Each token carries a list of allowed input types:
 - `scroll` - scroll wheel
 - `keyboard` - key press, text typing, hotkeys
 - `screen_toggle` - enable/disable screen capture
+- `audio` - receive the system audio stream
+- `clipboard` - read/write the host clipboard on request
+- `chat` - send chat messages to the other connected devices
+- `files` - upload and download shared files
 - `ping` - health check pings (always allowed)
+
+## Self-signed HTTPS (`--https`)
+
+Optional and opt-in. It provides a secure context for clipboard/wake lock/mic on a LAN IP, but a self-signed certificate has **no CA validation** - a LAN attacker could impersonate the server. Use it only on a trusted network; a tunnel (Cloudflare/Tailscale/Pinggy/Zrok2) is the recommended remote path. The private key is written with 0600 permissions.
+
+## File Sharing
+
+Received files are written to `~/Downloads/AnywhereInput` (override with `ANYWHEREINPUT_RECEIVE_DIR`). Uploads are streamed to disk with a 100 MB cap per file (`ANYWHEREINPUT_MAX_FILE_MB` overrides it), names are reduced to a safe basename, existing files are never overwritten, and downloads are restricted to that directory (path traversal is rejected). Files stay there until you delete them - the server does not clean them up. The admin app can also copy a file from the PC into that directory to share it with the devices (loopback-only endpoint).
 
 Create restricted tokens via:
 - Admin app (`anywhereinput --app`) → Tokens tab → + New Token
@@ -101,6 +121,7 @@ location / {
 ```
 
 ### Best Practices
+- **Never run the server elevated** (Administrator/root) - it only needs your desktop session, and elevation widens what a compromised session can control
 - Rotate the token periodically (press `n` + Enter)
 - Use per-token permissions to restrict what restricted devices can do
 - Use IP allowlists to limit which networks each token can connect from
