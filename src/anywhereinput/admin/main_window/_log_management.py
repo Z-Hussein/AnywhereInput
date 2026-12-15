@@ -12,6 +12,9 @@ LOG_COLORS = {
     "TOKEN": "#bc8cff",
 }
 
+# Bounded buffer - a long-running server must not grow the GUI forever.
+MAX_LOG_LINES = 5000
+
 
 def detect_log_level(text: str) -> str:
     upper = text.upper()
@@ -26,9 +29,44 @@ def detect_log_level(text: str) -> str:
     return "INFO"
 
 
+def _log_line_html(detected_level: str, text: str) -> str:
+    color = LOG_COLORS.get(detected_level, "#c9d1d9")
+    prefix = detected_level.ljust(6)
+    return (
+        f'<span style="color: {color}; font-weight: bold;">{prefix}</span>'
+        f'  <span style="color: #c9d1d9;">{escape_html(text)}</span>'
+    )
+
+
+def _matches_log_filter(window, text: str, detected_level: str) -> bool:
+    search = window.log_filter_input.text().lower()
+    level = window.log_level_combo.currentText()
+    if level != "All" and detected_level != level:
+        return False
+    if search and search not in text.lower():
+        return False
+    return True
+
+
+def _autoscroll(window) -> None:
+    if window.auto_scroll_cb.isChecked():
+        sb = window.log_text.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+
 def on_log(window, text: str) -> None:
-    window._log_lines.append((text, detect_log_level(text)))
-    apply_log_filters(window)
+    entry = (text, detect_log_level(text))
+    window._log_lines.append(entry)
+    overflow = len(window._log_lines) - MAX_LOG_LINES
+    if overflow > 0:
+        del window._log_lines[:overflow]
+
+    # Append just this line (re-rendering everything per line is O(n²)).
+    # The QTextEdit is capped too so view and buffer stay in sync.
+    window.log_text.document().setMaximumBlockCount(MAX_LOG_LINES)
+    if _matches_log_filter(window, *entry):
+        window.log_text.append(_log_line_html(*entry))
+        _autoscroll(window)
 
     # Detect tunnel URL first (takes priority over local URL)
     tunnel_match = re.search(
@@ -62,6 +100,12 @@ def on_log(window, text: str) -> None:
                 url = match.group(1)
                 window.url_lbl.setText(url)
                 window.copy_url_btn.setEnabled(True)
+
+    # Track the current session token for the QR dialog (printed at startup
+    # and again on token rotation).
+    token_match = re.search(r"(?:New token|Token):\s*(\S+)", text)
+    if token_match:
+        window._session_token = token_match.group(1)
 
     # Detect tunnel failure
     if "tunnel" in text.lower() and (
@@ -111,26 +155,12 @@ def on_log(window, text: str) -> None:
 
 
 def apply_log_filters(window) -> None:
-    search = window.log_filter_input.text().lower()
-    level = window.log_level_combo.currentText()
-
+    """Re-render the whole log - only needed when the filter changes."""
     window.log_text.clear()
     for text, detected_level in window._log_lines:
-        if level != "All" and detected_level != level:
-            continue
-        if search and search not in text.lower():
-            continue
-        color = LOG_COLORS.get(detected_level, "#c9d1d9")
-        prefix = detected_level.ljust(6)
-        html = (
-            f'<span style="color: {color}; font-weight: bold;">{prefix}</span>'
-            f'  <span style="color: #c9d1d9;">{escape_html(text)}</span>'
-        )
-        window.log_text.append(html)
-
-    if window.auto_scroll_cb.isChecked():
-        sb = window.log_text.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        if _matches_log_filter(window, text, detected_level):
+            window.log_text.append(_log_line_html(detected_level, text))
+    _autoscroll(window)
 
 
 def filter_logs(window, _text=None) -> None:
@@ -150,7 +180,7 @@ def export_logs(window) -> None:
     )
     if path:
         try:
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 for text, _level in window._log_lines:
                     f.write(text + "\n")
             QMessageBox.information(window, "Exported", f"Logs saved to:\n{path}")
