@@ -5,8 +5,24 @@ import asyncio
 from typing import Optional, Dict, Tuple
 from aiohttp import web
 from anywhereinput.logging_config import get_logger
+from anywhereinput._ip import parse_ip_str, resolve_client_ip
 
 log = get_logger(__name__)
+
+
+def _request_peer_host(request: web.Request) -> str:
+    """Host part of the direct TCP peer address."""
+    peer = request.remote
+    if isinstance(peer, str):
+        return parse_ip_str(peer)[0]
+    return getattr(peer, "host", "unknown") if peer else "unknown"
+
+
+def _request_key(request: web.Request) -> str:
+    """Rate-limit key: client IP, trusting X-Forwarded-For only from loopback."""
+    return resolve_client_ip(
+        _request_peer_host(request), request.headers.get("X-Forwarded-For")
+    )
 
 
 class RateLimiter:
@@ -23,16 +39,28 @@ class RateLimiter:
         self.burst_allowance = burst_allowance
         self._buckets: Dict[str, Tuple[float, int]] = {}  # ip -> (window_start, count)
         self._lock = asyncio.Lock()
+        self._last_cleanup = 0.0
+        self._max_buckets = 10_000
 
     def _get_key(self, request: web.Request) -> str:
         """Extract client IP for rate limiting."""
-        xff = request.headers.get("X-Forwarded-For")
-        if xff:
-            return xff.split(",")[0].strip()
-        peer = request.remote
-        if isinstance(peer, str):
-            return peer
-        return getattr(peer, "host", "unknown") if peer else "unknown"
+        return _request_key(request)
+
+    def _maybe_cleanup(self, now: float) -> None:
+        """Bound memory: sweep expired buckets and cap table size.
+
+        Must be called while holding ``self._lock``.
+        """
+        if now - self._last_cleanup < 60.0 and len(self._buckets) < self._max_buckets:
+            return
+        self._last_cleanup = now
+        self.cleanup_old_entries()
+        if len(self._buckets) > self._max_buckets:
+            # Keep only the most recently active half.
+            keep = sorted(self._buckets.items(), key=lambda kv: kv[1][0], reverse=True)[
+                : self._max_buckets // 2
+            ]
+            self._buckets = dict(keep)
 
     async def check_rate_limit(
         self, request: web.Request
@@ -45,6 +73,7 @@ class RateLimiter:
         now = time.monotonic()
 
         async with self._lock:
+            self._maybe_cleanup(now)
             window_start, count = self._buckets.get(key, (now, 0))
 
             if now - window_start >= self.window_seconds:
@@ -98,13 +127,7 @@ class RateLimitMiddleware:
 
     def _get_key(self, request: web.Request) -> str:
         """Extract client IP for rate limiting."""
-        xff = request.headers.get("X-Forwarded-For")
-        if xff:
-            return xff.split(",")[0].strip()
-        peer = request.remote
-        if isinstance(peer, str):
-            return peer
-        return getattr(peer, "host", "unknown") if peer else "unknown"
+        return _request_key(request)
 
     def _get_limiter_for_path(self, path: str) -> Optional[RateLimiter]:
         for pattern, limiter in self.path_limiters.items():
