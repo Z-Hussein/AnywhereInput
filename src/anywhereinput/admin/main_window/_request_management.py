@@ -15,6 +15,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
 
 from .._approval_dialog import ApprovalDialog
+from .._utils import server_url
 from ._ui_helpers import make_empty_state
 
 log = logging.getLogger("anywhereinput.admin")
@@ -26,38 +27,47 @@ def refresh_requests(window) -> None:
         import urllib.request as urq
 
         port = window.settings_panel.get_params()["port"]
-        req = urq.Request(f"http://127.0.0.1:{port}/api/requests")
+        req = urq.Request(server_url(port, "/api/requests"))
         with urq.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read())
 
-        requests_list = data.get("requests", [])
-        window._current_requests = requests_list
-
-        new_pending = [r for r in requests_list if r.get("status") == "pending"]
-        window._pending_count = len(new_pending)
-        window.pending_count_lbl.setText(str(len(new_pending)))
-
-        for req_item in new_pending:
-            req_id = req_item.get("id")
-            if req_id and req_id not in window._notified_request_ids:
-                window._notified_request_ids.add(req_id)
-                if window._tray_icon:
-                    from ._notifications import show_connection_notification
-
-                    show_connection_notification(window, req_item)
-
-        populate_pending_cards(window, requests_list)
+        apply_requests(window, data.get("requests", []))
 
     except Exception as e:
-        while window.pending_layout.count():
-            item = window.pending_layout.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
-        err = QLabel(f"Server not running: {e}")
-        err.setStyleSheet("color: #ef4444; padding: 12px; font-size: 11px;")
-        err.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        window.pending_layout.addWidget(err)
+        apply_requests_error(window, e)
+
+
+def apply_requests(window, requests_list) -> None:
+    """Update the pending cards from already-fetched request data."""
+    window._current_requests = requests_list
+
+    new_pending = [r for r in requests_list if r.get("status") == "pending"]
+    window._pending_count = len(new_pending)
+    window.pending_count_lbl.setText(str(len(new_pending)))
+
+    for req_item in new_pending:
+        req_id = req_item.get("request_id")
+        if req_id and req_id not in window._notified_request_ids:
+            window._notified_request_ids.add(req_id)
+            if window._tray_icon:
+                from ._notifications import show_connection_notification
+
+                show_connection_notification(window, req_item)
+
+    search = getattr(window, "pending_search_input", None)
+    filter_pending(window, search.text() if search else "")
+
+
+def apply_requests_error(window, e) -> None:
+    while window.pending_layout.count():
+        item = window.pending_layout.takeAt(0)
+        w = item.widget()
+        if w:
+            w.deleteLater()
+    err = QLabel(f"Server not running: {e}")
+    err.setStyleSheet("color: #ef4444; padding: 12px; font-size: 11px;")
+    err.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    window.pending_layout.addWidget(err)
 
 
 def populate_pending_cards(window, requests_list) -> None:
@@ -75,8 +85,10 @@ def populate_pending_cards(window, requests_list) -> None:
         )
         window.pending_layout.addWidget(empty)
     else:
-        for i, req_item in enumerate(requests_list):
-            window.pending_layout.addWidget(make_request_card(window, i, req_item))
+        for req_item in requests_list:
+            window.pending_layout.addWidget(
+                make_request_card(window, req_item.get("request_id"), req_item)
+            )
         window.pending_layout.addStretch()
 
 
@@ -95,7 +107,7 @@ def filter_pending(window, text: str) -> None:
     populate_pending_cards(window, filtered)
 
 
-def make_request_card(window, row, req) -> QWidget:
+def make_request_card(window, req_id, req) -> QWidget:
     status = req.get("status", "pending")
     card = QWidget()
     card.setStyleSheet(
@@ -171,7 +183,7 @@ def make_request_card(window, row, req) -> QWidget:
             "}"
             "QPushButton:hover { background: #15803d; }"
         )
-        approve_btn.clicked.connect(lambda _, r=row: approve_request(window, r))
+        approve_btn.clicked.connect(lambda _, rid=req_id: approve_request(window, rid))
         card_layout.addWidget(approve_btn)
 
         decline_btn = QPushButton("Decline")
@@ -187,7 +199,7 @@ def make_request_card(window, row, req) -> QWidget:
             "}"
             "QPushButton:hover { background: #b91c1c; }"
         )
-        decline_btn.clicked.connect(lambda _, r=row: decline_request(window, r))
+        decline_btn.clicked.connect(lambda _, rid=req_id: decline_request(window, rid))
         card_layout.addWidget(decline_btn)
     elif status == "approved" and token:
         from ._token_management import copy_token
@@ -211,11 +223,13 @@ def make_request_card(window, row, req) -> QWidget:
     return card
 
 
-def approve_request(window, row) -> None:
-    if row >= len(window._current_requests):
+def approve_request(window, req_id) -> None:
+    req = next(
+        (r for r in window._current_requests if r.get("request_id") == req_id), None
+    )
+    if req is None:
+        QMessageBox.warning(window, "Error", "Request is no longer available.")
         return
-    req = window._current_requests[row]
-    req_id = req.get("request_id")
     client_name = req.get("client_name", "?")
 
     if not req_id:
@@ -228,7 +242,7 @@ def approve_request(window, row) -> None:
     try:
         import urllib.request as urq
 
-        req_urq = urq.Request(f"http://127.0.0.1:{port}/api/requests")
+        req_urq = urq.Request(server_url(port, "/api/requests"))
         with urq.urlopen(req_urq, timeout=3) as resp:
             data = json.loads(resp.read())
         for r in data.get("requests", []):
@@ -252,7 +266,7 @@ def approve_request(window, row) -> None:
             body["permissions"] = permissions
             data = json.dumps(body).encode()
             req_urq = urq.Request(
-                f"http://127.0.0.1:{port}/api/requests/{req_id}/approve",
+                server_url(port, f"/api/requests/{req_id}/approve"),
                 data=data,
                 headers={"Content-Type": "application/json"},
                 method="PATCH",
@@ -279,7 +293,7 @@ def get_request_token(window, req_id) -> str:
         import urllib.request as urq
 
         port = window.settings_panel.get_params()["port"]
-        req_urq = urq.Request(f"http://127.0.0.1:{port}/api/requests")
+        req_urq = urq.Request(server_url(port, "/api/requests"))
         with urq.urlopen(req_urq, timeout=3) as resp:
             data = json.loads(resp.read())
         for r in data.get("requests", []):
@@ -290,11 +304,13 @@ def get_request_token(window, req_id) -> str:
     return ""
 
 
-def decline_request(window, row) -> None:
-    if row >= len(window._current_requests):
+def decline_request(window, req_id) -> None:
+    req = next(
+        (r for r in window._current_requests if r.get("request_id") == req_id), None
+    )
+    if req is None:
+        QMessageBox.warning(window, "Error", "Request is no longer available.")
         return
-    req = window._current_requests[row]
-    req_id = req.get("request_id")
     client_name = req.get("client_name", "?")
 
     ok = QMessageBox.question(
@@ -311,7 +327,7 @@ def decline_request(window, row) -> None:
 
         port = window.settings_panel.get_params()["port"]
         req_urq = urq.Request(
-            f"http://127.0.0.1:{port}/api/requests/{req_id}/decline",
+            server_url(port, f"/api/requests/{req_id}/decline"),
             method="PATCH",
         )
         with urq.urlopen(req_urq, timeout=5) as resp:
