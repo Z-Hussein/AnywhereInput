@@ -36,6 +36,10 @@ class TokenStore:
                 "scroll",
                 "keyboard",
                 "screen_toggle",
+                "audio",
+                "clipboard",
+                "chat",
+                "files",
             ],
             "allowed_ips": allowed_ips or [],
         }
@@ -91,11 +95,30 @@ class TokenStore:
     def load(self) -> None:
         if self.path.exists():
             try:
-                with open(self.path) as f:
-                    self._data = json.load(f)
-            except (json.JSONDecodeError, IOError):
+                with open(self.path, encoding="utf-8") as f:
+                    data = json.load(f)
+                self._data = data if isinstance(data, dict) else {}
+            except (json.JSONDecodeError, IOError, UnicodeDecodeError):
                 self._data = {}
 
     def save(self) -> None:
-        with open(self.path, "w") as f:
-            json.dump(self._data, f, indent=2)
+        """Persist atomically so a crash can't corrupt the token store."""
+        import os
+
+        tmp_path = self.path.with_name(self.path.name + ".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(self._data, f, indent=2)
+            # Tokens are credentials - don't leave the file world-readable.
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            tmp_path.replace(self.path)
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
