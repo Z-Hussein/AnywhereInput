@@ -1,17 +1,3 @@
 @echo off
 title AnywhereInput - Pinggy.io
-
-
-REM Change to project root (two levels up from scripts\windows)
-cd /d "%~dp0..\.."
-
-echo.
-echo ░█▀█░█▀█░█░█░█ ░ █░█░█░█▀▀░█▀▄░█▀▀░▀█▀░█▀█░█▀█░█░█░▀█▀
-echo ░█▀█░█░█░░█░░█▄▀▄█░█▀█░█▀▀░█▀▄░█▀▀░░█░░█░█░█▀▀░█░█░░█░
-echo ░▀░▀░▀░▀░░▀░░▀░ ░▀ ▀░▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀░▀░▀░░░▀▀▀░░▀░.com
-echo   AnywhereInput v1.3.0 - Remote Control Your PC
-echo.
-
-if exist ".venv\Scripts\activate.bat" call .venv\Scripts\activate.bat
-python -m anywhereinput.server --tunnel pinggy
-pause
+call "%~dp0run.bat" pinggy
