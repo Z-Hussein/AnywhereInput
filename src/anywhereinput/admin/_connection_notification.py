@@ -1,124 +1,167 @@
-"""Desktop notification widget for incoming connection requests."""
+"""MainWindow - main admin window with tabs."""
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont
-from PyQt6.QtWidgets import (
-    QApplication,
-    QVBoxLayout,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QFrame,
+from PyQt6.QtWidgets import QMainWindow
+
+from .main_window import (
+    get_icon_path,
+    setup_ui,
+    start_server,
+    stop_server,
+    reconnect_tunnel,
+    copy_server_url,
+    reset_copy_button,
+    open_in_browser,
+    refresh_tokens,
+    filter_token_table,
+    new_token,
+    token_context_menu,
+    select_all_tokens,
+    clear_selection,
+    remove_selected_multi,
+    filter_clients,
+    kick_client,
+    block_client_ip,
+    open_client_dialog,
+    filter_pending,
+    approve_request,
+    decline_request,
+    on_log,
+    filter_logs,
+    clear_logs,
+    export_logs,
+    on_status_changed,
+    start_auto_refresh,
+    stop_auto_refresh,
+    auto_refresh_tick,
+    show_info,
+    open_config_folder,
 )
 
 
-class ConnectionNotificationWidget(QFrame):
-    """Floating notification with Approve/Decline buttons for incoming requests."""
+def _get_icon_path():
+    return get_icon_path()
 
-    approved = pyqtSignal()  # type: ignore[call-arg]
-    declined = pyqtSignal()  # type: ignore[call-arg]
-    dismissed = pyqtSignal()  # type: ignore[call-arg]
 
-    def __init__(self, client_name: str, client_ip: str, parent=None):
-        super().__init__(parent)
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedWidth(320)
-        self._build_ui(client_name, client_ip)
-        self._auto_dismiss_timer = QTimer(self)
-        self._auto_dismiss_timer.setSingleShot(True)
-        self._auto_dismiss_timer.timeout.connect(self._on_dismiss)
-        self._auto_dismiss_timer.start(15000)
-        self.show()
-        self._position_in_corner()
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("AnywhereInput Admin")
+        self.setMinimumSize(1100, 700)
+        self._log_lines = []
+        self._current_requests = []
+        self._current_clients = []
+        self._current_tokens = []
+        self._server_start_time = None
+        self._tunnel_url = None
+        self._session_token = ""
+        self._server_thread = None
+        self._auto_refresh_worker = None
+        self._last_params = None
+        self._active_notifications = []
+        self._pending_count = 0
+        self._last_chat_seq = 0
+        self._notified_request_ids = set()
+        self._info_dialog = None
+        self._tray_icon = None
+        from ._token_store import TokenStore
 
-    def _build_ui(self, client_name: str, client_ip: str):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        self._store = TokenStore()
+        self.init_ui()
 
-        container = QFrame()
-        container.setStyleSheet(
-            "QFrame {"
-            "  background: #1e293b;"
-            "  border: 1px solid #334155;"
-            "  border-radius: 8px;"
-            "}"
-        )
-        container_layout = QVBoxLayout(container)
-        container_layout.setContentsMargins(14, 12, 14, 12)
-        container_layout.setSpacing(6)
+    def init_ui(self):
+        setup_ui(self)
 
-        header = QLabel("🔔 Incoming Connection")
-        header.setFont(QFont("Sans", 11, QFont.Weight.Bold))
-        header.setStyleSheet("color: #f1f5f9; background: transparent;")
-        container_layout.addWidget(header)
+    # ── Delegate all methods to the respective modules ──────────────
 
-        name_lbl = QLabel(client_name or "Unknown Device")
-        name_lbl.setFont(QFont("Sans", 10))
-        name_lbl.setStyleSheet("color: #e2e8f0; background: transparent;")
-        container_layout.addWidget(name_lbl)
+    def _start_server(self):
+        start_server(self)
 
-        ip_lbl = QLabel(client_ip or "unknown")
-        ip_lbl.setFont(QFont("Monospace", 9))
-        ip_lbl.setStyleSheet("color: #94a3b8; background: transparent;")
-        container_layout.addWidget(ip_lbl)
+    def _stop_server(self):
+        stop_server(self)
 
-        container_layout.addSpacing(6)
+    def _reconnect_tunnel(self):
+        reconnect_tunnel(self)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+    def _copy_server_url(self):
+        copy_server_url(self)
 
-        approve_btn = QPushButton("Approve")
-        approve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        approve_btn.setStyleSheet(
-            "QPushButton {"
-            "  background: #16a34a; color: white; border: none;"
-            "  border-radius: 4px; padding: 6px 16px; font-weight: bold;"
-            "}"
-            "QPushButton:hover { background: #15803d; }"
-        )
-        approve_btn.clicked.connect(self._on_approve)
-        btn_row.addWidget(approve_btn)
+    def _reset_copy_button(self):
+        reset_copy_button(self)
 
-        decline_btn = QPushButton("Decline")
-        decline_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        decline_btn.setStyleSheet(
-            "QPushButton {"
-            "  background: #dc2626; color: white; border: none;"
-            "  border-radius: 4px; padding: 6px 16px; font-weight: bold;"
-            "}"
-            "QPushButton:hover { background: #b91c1c; }"
-        )
-        decline_btn.clicked.connect(self._on_decline)
-        btn_row.addWidget(decline_btn)
+    def _open_browser(self):
+        open_in_browser(self)
 
-        container_layout.addLayout(btn_row)
-        layout.addWidget(container)
+    def _refresh_tokens(self):
+        refresh_tokens(self)
 
-    def _position_in_corner(self):
-        screen = QApplication.primaryScreen()
-        if screen:
-            geo = screen.availableGeometry()
-            x = geo.right() - self.width() - 20
-            y = geo.bottom() - self.height() - 20
-            self.move(x, y)
+    def _filter_token_table(self, text):
+        filter_token_table(self, text)
 
-    def _on_approve(self):
-        self._auto_dismiss_timer.stop()
-        self.approved.emit()
-        self.dismissed.emit()
-        self.close()
+    def _new_token(self):
+        new_token(self)
 
-    def _on_decline(self):
-        self._auto_dismiss_timer.stop()
-        self.declined.emit()
-        self.dismissed.emit()
-        self.close()
+    def _select_all_tokens(self):
+        select_all_tokens(self)
 
-    def _on_dismiss(self):
-        self.dismissed.emit()
-        self.close()
+    def _clear_selection(self):
+        clear_selection(self)
+
+    def _remove_selected_multi(self):
+        remove_selected_multi(self)
+
+    def _token_context_menu(self, pos):
+        token_context_menu(self, pos)
+
+    def _on_mode_changed(self, index):
+        pass
+
+    def _filter_clients(self, text):
+        filter_clients(self, text)
+
+    def _kick_client(self, token_id, name):
+        kick_client(self, token_id, name)
+
+    def _block_client_ip(self, ip):
+        block_client_ip(self, ip)
+
+    def _open_client_dialog(self):
+        open_client_dialog(self)
+
+    def _filter_pending(self, text):
+        filter_pending(self, text)
+
+    def _approve_request(self, token_id):
+        approve_request(self, token_id)
+
+    def _deny_request(self, token_id):
+        decline_request(self, token_id)
+
+    def _on_log(self, text):
+        on_log(self, text)
+
+    def _filter_logs(self):
+        filter_logs(self)
+
+    def _clear_logs(self):
+        clear_logs(self)
+
+    def _export_logs(self):
+        export_logs(self)
+
+    def _on_status_changed(self, status):
+        on_status_changed(self, status)
+
+    def _start_auto_refresh(self):
+        start_auto_refresh(self)
+
+    def _stop_auto_refresh(self):
+        stop_auto_refresh(self)
+
+    def _auto_refresh_tick(self):
+        auto_refresh_tick(self)
+
+    def _show_info(self):
+        show_info(self)
+
+    def _open_config_folder(self):
+        open_config_folder()
