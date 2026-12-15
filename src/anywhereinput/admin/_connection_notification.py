@@ -15,9 +15,9 @@ from PyQt6.QtWidgets import (
 class ConnectionNotificationWidget(QFrame):
     """Floating notification with Approve/Decline buttons for incoming requests."""
 
-    approved = pyqtSignal()
-    declined = pyqtSignal()
-    dismissed = pyqtSignal()
+    approved = pyqtSignal()  # type: ignore[call-arg]
+    declined = pyqtSignal()  # type: ignore[call-arg]
+    dismissed = pyqtSignal()  # type: ignore[call-arg]
 
     def __init__(self, client_name: str, client_ip: str, parent=None):
         super().__init__(parent)
