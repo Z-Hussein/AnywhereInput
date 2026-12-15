@@ -17,6 +17,10 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # CRITICAL: cd to project root before anything else
 cd "$PROJECT_ROOT"
 
+# Read the version from pyproject.toml so the banner never goes stale
+AI_VERSION="$(grep -m1 '^version = ' "$PROJECT_ROOT/pyproject.toml" 2>/dev/null | cut -d'"' -f2)"
+AI_VERSION="${AI_VERSION:-dev}"
+
 clear 2>/dev/null || true
 
 print_banner() {
@@ -24,7 +28,7 @@ print_banner() {
     echo "░█▀█░█▀█░█░█░█ ░ █░█░█░█▀▀░█▀▄░█▀▀░▀█▀░█▀█░█▀█░█░█░▀█▀"
     echo "░█▀█░█░█░░█░░█▄▀▄█░█▀█░█▀▀░█▀▄░█▀▀░░█░░█░█░█▀▀░█░█░░█░"
     echo "░▀░▀░▀░▀░░▀░░▀░ ░▀ ▀░▀░▀▀▀░▀░▀░▀▀▀░▀▀▀░▀░▀░▀░░░▀▀▀░░▀░.com"
-    echo "  AnywhereInput v1.3.0 - Remote Control Your PC"
+    echo "  AnywhereInput v${AI_VERSION} - Remote Control Your PC"
     echo "        by AnywhereInput.com Github: @Z-Hussein"
     echo -e "${NC}"
 }
@@ -51,7 +55,7 @@ if [ ! -x ".venv/bin/python" ]; then
     echo ""
 
     if ! command -v python3 &> /dev/null; then
-        echo -e "${RED}ERROR: Python 3 not found. Please install Python 3.9+${NC}"
+        echo -e "${RED}ERROR: Python 3 not found. Please install Python 3.10+${NC}"
         exit 1
     fi
 
@@ -83,7 +87,7 @@ source .venv/bin/activate || { echo -e "${RED}ERROR: Failed to activate virtual 
 }
 
 # Always run the module from the project venv to avoid broken script wrappers
-ANYWHEREINPUT_CMD="$PROJECT_ROOT/.venv/bin/python -m anywhereinput.server"
+ANYWHEREINPUT_CMD="$PROJECT_ROOT/.venv/bin/python -m anywhereinput"
 
 # ── Tunnel availability helpers ────────────────────────────────────────────
 check_cloudflare() {
@@ -128,7 +132,7 @@ show_menu() {
         2) $ANYWHEREINPUT_CMD --tunnel tailscale ;;
         3) $ANYWHEREINPUT_CMD --tunnel pinggy ;;
         4) $ANYWHEREINPUT_CMD --tunnel zrok2 ;;
-        5) $ANYWHEREINPUT_CMD ;;
+        5) $ANYWHEREINPUT_CMD --tunnel local ;;
         q|Q) exit 0 ;;
         *) show_menu ;;
     esac
