@@ -99,7 +99,9 @@ def send_file_from_pc(window) -> None:
 def send_chat(window) -> None:
     """POST the input text to ``/api/chat`` (shown as "PC" to every client)."""
     input_widget = getattr(window, "chat_input", None)
-    text = input_widget.text().strip() if input_widget else ""
+    if input_widget is None:
+        return
+    text = input_widget.text().strip()
     if not text:
         return
     port = window.settings_panel.get_params()["port"]
