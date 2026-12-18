@@ -39,11 +39,18 @@ def test_tunnel_manager_resolve_upstream_host():
 def test_tunnel_manager_list_providers_returns_dict():
     """list_providers returns a dict of name -> availability bool."""
     from anywhereinput.tunnel_manager import TunnelManager
-    result = TunnelManager().list_providers()
-    assert isinstance(result, dict)
-    for k, v in result.items():
-        assert isinstance(k, str)
-        assert isinstance(v, bool)
+
+    class _StubProvider:
+        def __init__(self):
+            pass  # must not touch binaries or the network
+
+        def is_available(self):
+            return True
+
+    tm = TunnelManager()
+    with mock.patch.object(TunnelManager, "PROVIDERS", {"stub": _StubProvider}):
+        result = tm.list_providers()
+    assert result == {"stub": True}
 
 
 def test_tunnel_manager_start_unknown_provider_returns_false():
