@@ -196,6 +196,9 @@ class TestRateLimiterMemory:
 
         rl = RateLimiter(max_requests=10, window_seconds=60)
         now = time.monotonic()
+        # Force the periodic sweep: _last_cleanup starts at 0.0, and on a
+        # freshly booted machine (CI runner) monotonic() may still be < 60.
+        rl._last_cleanup = now - 61
         rl._buckets = {f"ip{i}": (now - 400, 3) for i in range(50)}
 
         req = mock.MagicMock()
