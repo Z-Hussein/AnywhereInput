@@ -496,7 +496,7 @@ class TestTunnelManager:
             side_effect=lambda n: "/usr/bin/zrok" if n == "zrok" else None,
         ):
             zt = Zrok2Tunnel()
-        with mock.patch(
+        with mock.patch("anywhereinput.tunnel_manager._fcntl", None), mock.patch(
             "anywhereinput.tunnel_manager.subprocess.run",
             return_value=mock.Mock(returncode=0, stdout="", stderr=""),
         ), mock.patch(
