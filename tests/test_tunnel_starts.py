@@ -99,7 +99,11 @@ def test_kill_process_group_terminates():
         proc.terminate.assert_called_once()
         proc.wait.assert_called()
     else:
-        with mock.patch("anywhereinput.tunnel_manager.os.killpg") as killpg:
+        # The fake pid does not exist, so getpgid must be stubbed or the
+        # code correctly falls back to proc.kill().
+        with mock.patch(
+            "anywhereinput.tunnel_manager.os.getpgid", return_value=12345
+        ), mock.patch("anywhereinput.tunnel_manager.os.killpg") as killpg:
             tm._kill_process_group(proc)
         killpg.assert_called_once()
 
