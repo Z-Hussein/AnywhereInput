@@ -1,0 +1,36 @@
+# AnywhereInput server in Docker - Linux hosts only.
+#
+# Screen capture and input need the host's X11 display, so this example uses
+# host networking and mounts the X11 socket. Wayland desktops work through
+# XWayland. Details and troubleshooting: docs/DOCKER.md
+#
+#   docker compose up -d --build
+#   docker compose logs -f          # shows the access URL/token
+
+services:
+  anywhereinput:
+    build:
+      context: .
+      args:
+        # Match your host user so the X11 socket is accessible.
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    image: anywhereinput:local
+    container_name: anywhereinput
+    restart: unless-stopped
+    # Host networking: simplest way to reach X11, audio and your LAN.
+    network_mode: host
+    environment:
+      - DISPLAY=${DISPLAY:-:0}
+      # Optional audio - uncomment together with the PulseAudio volume below:
+      # - PULSE_SERVER=unix:/run/user/${UID:-1000}/pulse/native
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:ro
+      # Writable location for the token file (ANYWHEREINPUT_DATA_DIR):
+      - ./data:/data
+      # Server logs:
+      - ./data/logs:/home/app/.local/share/AnywhereInput/logs
+      # Optional audio socket:
+      # - /run/user/${UID:-1000}/pulse:/run/user/${UID:-1000}/pulse:ro
+    # The default command is a local-only server. For a tunnel instead:
+    # command: ["--host", "0.0.0.0", "--tunnel", "cloudflare"]

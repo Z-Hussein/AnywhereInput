@@ -1,0 +1,93 @@
+name: 🐛 Bug report
+description: Something is broken or behaves unexpectedly
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please include as much detail as you can -
+        connection problems are usually environment-specific.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug.
+      placeholder: "The screen stream freezes after ~30s on a Cloudflare tunnel..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start `anywhereinput --tunnel cloudflare`
+        2. Open the URL on an iPhone in Safari
+        3. ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Which part?
+      multiple: true
+      options:
+        - Screen streaming
+        - Mouse / keyboard input
+        - Audio
+        - Clipboard
+        - Tunnel / connection
+        - Admin app (PyQt6)
+        - Installation / packaging
+        - Documentation
+        - Other
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`anywhereinput --version` or the PyPI version"
+      placeholder: "1.3.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: host-os
+    attributes:
+      label: Host OS (the PC being controlled)
+      options:
+        - Windows
+        - Linux (X11)
+        - Linux (Wayland)
+        - macOS
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: client
+    attributes:
+      label: Client device + browser
+      placeholder: "Pixel 8 / Chrome 130, or Windows laptop / Firefox"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: |
+        Server output, browser console errors, or `logs/` content.
+        **Remove tokens and URLs before pasting.**
+      render: shell
+    validations:
+      required: false
