@@ -12,6 +12,9 @@ def _make_worker(monkeypatch):
     recorder.size.return_value = (1920, 1080)
     recorder.position.return_value = (10, 20)
     monkeypatch.setattr(mw_mod, "pyautogui", recorder)
+    # On Linux under Xvfb the worker takes the direct-X11 path and never
+    # calls pyautogui for moves - force the pyautogui path for the test.
+    monkeypatch.setattr(mw_mod.MouseWorker, "_init_x11", staticmethod(lambda: None))
     return MouseWorker(), recorder
 
 
