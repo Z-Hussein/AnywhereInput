@@ -48,9 +48,9 @@ def test_worker_emits_payload(qapp):
 
     assert payloads, "worker never emitted data"
     payload = payloads[0]
-    assert set(payload) == {"tokens", "requests", "clients", "engine"}
+    assert set(payload) == {"tokens", "requests", "clients", "engine", "chat"}
     assert payload["engine"] == {"url": "http://127.0.0.1:1234/api/engine"}
-    assert fetch.call_count >= 4
+    assert fetch.call_count >= 5
 
 
 def test_worker_fetch_returns_none_on_failure(qapp):
@@ -66,6 +66,7 @@ def test_worker_fetch_returns_none_on_failure(qapp):
         "requests": None,
         "clients": None,
         "engine": None,
+        "chat": None,
     }
 
 
