@@ -378,9 +378,11 @@ def format_metrics_html(server: "AnywhereInputServer") -> str:
         for m in items:
             labels = ""
             if m.labels:
-                labels = "{" + ",".join(
-                    f'{k}="{_escape_label(v)}"' for k, v in m.labels.items()
-                ) + "}"
+                labels = (
+                    "{"
+                    + ",".join(f'{k}="{_escape_label(v)}"' for k, v in m.labels.items())
+                    + "}"
+                )
             rows.append(
                 "<tr>"
                 f"<td><code>{html.escape(m.name)}{html.escape(labels)}</code>"

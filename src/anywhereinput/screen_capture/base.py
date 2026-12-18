@@ -597,7 +597,10 @@ class ScreenCaptureBackend(ABC):
 
             buffer = io.BytesIO()
             img.save(
-                buffer, format="JPEG", quality=max(20, self.quality - 20), optimize=False
+                buffer,
+                format="JPEG",
+                quality=max(20, self.quality - 20),
+                optimize=False,
             )
             return buffer.getvalue()
         except Exception as e:

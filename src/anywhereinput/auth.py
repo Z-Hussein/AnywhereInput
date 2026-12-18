@@ -52,9 +52,7 @@ class TokenManager:
         if token_file is None:
             _data_dir = os.environ.get("ANYWHEREINPUT_DATA_DIR")
             if _data_dir:
-                self.token_file = (
-                    Path(_data_dir).expanduser() / "trusted_tokens.json"
-                )
+                self.token_file = Path(_data_dir).expanduser() / "trusted_tokens.json"
             else:
                 _module_dir = Path(__file__).resolve().parent
                 self.token_file = _module_dir.parent / "trusted_tokens.json"

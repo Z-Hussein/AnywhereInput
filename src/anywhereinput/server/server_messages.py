@@ -408,9 +408,7 @@ class MessageHandler:
             return
         now = time.monotonic()
         times = [
-            t
-            for t in getattr(ws, "_chat_times", [])
-            if now - t < self.CHAT_RATE_WINDOW
+            t for t in getattr(ws, "_chat_times", []) if now - t < self.CHAT_RATE_WINDOW
         ]
         if len(times) >= self.CHAT_RATE_MAX:
             await ws.send_json(

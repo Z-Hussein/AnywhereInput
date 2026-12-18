@@ -85,9 +85,7 @@ def _generate_with_cryptography(
         .not_valid_before(now - timedelta(minutes=5))
         .not_valid_after(now + timedelta(days=VALID_DAYS))
         .add_extension(x509.SubjectAlternativeName(san), critical=False)
-        .add_extension(
-            x509.BasicConstraints(ca=False, path_length=None), critical=True
-        )
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .sign(key_obj, hashes.SHA256())
     )
     cert.parent.mkdir(parents=True, exist_ok=True)
@@ -102,7 +100,9 @@ def _generate_with_cryptography(
     return True
 
 
-def _generate_with_openssl(cert: Path, key: Path, dns: List[str], ips: List[str]) -> bool:
+def _generate_with_openssl(
+    cert: Path, key: Path, dns: List[str], ips: List[str]
+) -> bool:
     # OpenSSL's IP: syntax is unambiguous for IPv4; skip IPv6 here.
     san = ",".join(
         [f"DNS:{name}" for name in dns] + [f"IP:{ip}" for ip in ips if ":" not in ip]
