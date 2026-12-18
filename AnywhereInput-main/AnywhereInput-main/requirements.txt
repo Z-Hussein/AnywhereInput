@@ -1,0 +1,6 @@
+# Development convenience file - installs the project with every optional
+# extra plus dev tools. pyproject.toml is the single source of truth for
+# dependencies; do not duplicate pins here.
+#
+# Usage: pip install -r requirements.txt
+-e .[dev,app,audio]

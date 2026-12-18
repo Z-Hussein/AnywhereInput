@@ -1,0 +1,9 @@
+{
+  "name": "anywhereinput-web-client",
+  "private": true,
+  "type": "module",
+  "description": "Browser client for AnywhereInput (served by the Python server)",
+  "scripts": {
+    "test": "node --test \"tests/js/*.test.js\""
+  }
+}
